@@ -382,8 +382,7 @@ export class DedicatedMatchEngine {
     const validRotation = Array.isArray(mapRotation)
       ? mapRotation.filter((id) => typeof id === 'string' && Boolean(MAPS[id]))
       : [];
-    this.mapRotation =
-      validRotation.length > 0 ? [...validRotation] : [...DEFAULT_MAP_ROTATION];
+    this.mapRotation = validRotation.length > 0 ? [...validRotation] : [...DEFAULT_MAP_ROTATION];
     this.rotationIndex = 0;
     this.mapId = this.mapRotation[0];
 
@@ -849,7 +848,10 @@ export class DedicatedMatchEngine {
   _computePath(fromPos, goalPos) {
     const goalPoint = {
       x: goalPos.x || 0,
-      y: goalPos.y !== undefined ? goalPos.y : this._getGroundHeight(goalPos.x || 0, goalPos.z || 0, fromPos.y || 0),
+      y:
+        goalPos.y !== undefined
+          ? goalPos.y
+          : this._getGroundHeight(goalPos.x || 0, goalPos.z || 0, fromPos.y || 0),
       z: goalPos.z || 0,
     };
 
@@ -1127,8 +1129,7 @@ export class DedicatedMatchEngine {
         bot.money -= ECONOMY.KEVLAR_PRICE;
         bot.armor = 100;
       }
-      const budget =
-        bot.team === TEAM.CT ? ['famas', 'mp9', 'nova'] : ['galil', 'mac10', 'nova'];
+      const budget = bot.team === TEAM.CT ? ['famas', 'mp9', 'nova'] : ['galil', 'mac10', 'nova'];
       for (const w of budget) {
         if (bot.money >= WEAPONS[w].price) {
           bot.money -= WEAPONS[w].price;
@@ -1673,7 +1674,10 @@ export class DedicatedMatchEngine {
     if (!id) {
       return { ok: false, reason: 'Missing player id' };
     }
-    const cleanName = String(name || id).trim().slice(0, 20) || String(id);
+    const cleanName =
+      String(name || id)
+        .trim()
+        .slice(0, 20) || String(id);
 
     // Idempotent update if player already registered
     const existing = this.humans.get(id);
@@ -1821,10 +1825,7 @@ export class DedicatedMatchEngine {
           this._dropBombAt(replacedBot.pos);
         }
       }
-    } else if (
-      this.mode === GAME_MODE.COMPETITIVE &&
-      this.match.phase !== ROUND_PHASE.FREEZE
-    ) {
+    } else if (this.mode === GAME_MODE.COMPETITIVE && this.match.phase !== ROUND_PHASE.FREEZE) {
       aliveNow = false;
       hp = 0;
     }
@@ -1927,11 +1928,7 @@ export class DedicatedMatchEngine {
     if (!human) {
       return { ok: false, team: null, reason: 'Player not found' };
     }
-    if (
-      targetTeam !== TEAM.CT &&
-      targetTeam !== TEAM.T &&
-      targetTeam !== TEAM.SPECTATOR
-    ) {
+    if (targetTeam !== TEAM.CT && targetTeam !== TEAM.T && targetTeam !== TEAM.SPECTATOR) {
       return { ok: false, team: human.team, reason: 'Invalid team' };
     }
     if (human.team === targetTeam) {
@@ -2643,7 +2640,12 @@ export class DedicatedMatchEngine {
       return { ok: true };
     }
 
-    if (action === 'plant_start' || action === 'plant_cancel' || action === 'defuse_start' || action === 'defuse_cancel') {
+    if (
+      action === 'plant_start' ||
+      action === 'plant_cancel' ||
+      action === 'defuse_start' ||
+      action === 'defuse_cancel'
+    ) {
       this._emit('bomb_event', {
         action,
         actorId: actor.id,
@@ -2674,10 +2676,7 @@ export class DedicatedMatchEngine {
     if (this.mode !== GAME_MODE.COMPETITIVE) {
       return false;
     }
-    if (
-      this.match.phase !== ROUND_PHASE.LIVE &&
-      this.match.phase !== ROUND_PHASE.BOMB_PLANTED
-    ) {
+    if (this.match.phase !== ROUND_PHASE.LIVE && this.match.phase !== ROUND_PHASE.BOMB_PLANTED) {
       return false;
     }
     const ctAlive = this._getLivingCombatants(TEAM.CT).length;
@@ -3006,11 +3005,7 @@ export class DedicatedMatchEngine {
 
     if (bot.team === TEAM.T) {
       if (this.bomb.state === 'planted') {
-        if (
-          bot.alertTimer > 0 &&
-          bot.alertPos &&
-          distXZ(bot.alertPos, this.bomb.pos) < 26
-        ) {
+        if (bot.alertTimer > 0 && bot.alertPos && distXZ(bot.alertPos, this.bomb.pos) < 26) {
           return bot.alertPos;
         }
         if (!bot.postPlantAnchor) {
@@ -3036,10 +3031,7 @@ export class DedicatedMatchEngine {
 
       if (this.bomb.carrierId === bot.id) {
         const site = sites[bot.targetSite] || sites.A || { x: 0, y: 0, z: 0, radius: 7 };
-        if (
-          !bot.holdAnchor ||
-          distXZ(bot.holdAnchor, site) > (site.radius || 7) * 0.8
-        ) {
+        if (!bot.holdAnchor || distXZ(bot.holdAnchor, site) > (site.radius || 7) * 0.8) {
           bot.holdAnchor = this._findClearOffsetSpot(site, 1.4, 4.2, bot.spotSeed || 0, {
             preferSameElevation: true,
             mustStayInSiteId: bot.targetSite,
@@ -3368,8 +3360,14 @@ export class DedicatedMatchEngine {
       const oz = bot.pos.z - other.pos.z;
       const od = Math.hypot(ox, oz);
       if (od < 2.2) {
-        const ux = od < 0.05 ? Math.cos(hashIdAngle(bot.id, other.id, bot.spotSeed, other.spotSeed)) : ox / od;
-        const uz = od < 0.05 ? Math.sin(hashIdAngle(bot.id, other.id, bot.spotSeed, other.spotSeed)) : oz / od;
+        const ux =
+          od < 0.05
+            ? Math.cos(hashIdAngle(bot.id, other.id, bot.spotSeed, other.spotSeed))
+            : ox / od;
+        const uz =
+          od < 0.05
+            ? Math.sin(hashIdAngle(bot.id, other.id, bot.spotSeed, other.spotSeed))
+            : oz / od;
         const w = ((2.2 - od) / 2.2) * 1.4;
         moveX += ux * w;
         moveZ += uz * w;
@@ -3450,11 +3448,7 @@ export class DedicatedMatchEngine {
       // Forward vision cone: ignore enemies behind the bot unless close footsteps (<5.5m),
       // recently damaged, or already tracking this enemy
       const distance = Math.sqrt(dSq);
-      if (
-        distance >= 5.5 &&
-        bot.recentDamageTimer <= 0 &&
-        bot.spottedEnemyId !== enemy.id
-      ) {
+      if (distance >= 5.5 && bot.recentDamageTimer <= 0 && bot.spottedEnemyId !== enemy.id) {
         const ex = enemy.pos.x - bot.pos.x;
         const ez = enemy.pos.z - bot.pos.z;
         const hDist = Math.hypot(ex, ez);
@@ -3500,8 +3494,7 @@ export class DedicatedMatchEngine {
     }
 
     const targetFeetY = visibleTarget.pos.y || 0;
-    const targetEyeY =
-      targetFeetY + (visibleTarget.isCrouching ? EYE_HEIGHT_CROUCH : EYE_HEIGHT);
+    const targetEyeY = targetFeetY + (visibleTarget.isCrouching ? EYE_HEIGHT_CROUCH : EYE_HEIGHT);
     const targetHeadY = targetEyeY - 0.04;
     const aimRefY = targetEyeY - 0.2;
 
@@ -3547,13 +3540,7 @@ export class DedicatedMatchEngine {
       } else {
         const baseBurst = this.difficulty.burstLength || 3;
         const variance =
-          baseBurst <= 3
-            ? this._rand() < 0.4
-              ? 1
-              : 0
-            : this._rand() < 0.4
-              ? -1
-              : 0;
+          baseBurst <= 3 ? (this._rand() < 0.4 ? 1 : 0) : this._rand() < 0.4 ? -1 : 0;
         bot.burstShotsRemaining = Math.max(3, Math.min(4, baseBurst + variance));
       }
       bot.burstShotIndex = 0;
@@ -3601,9 +3588,7 @@ export class DedicatedMatchEngine {
     const burstPenalty = shotIdxInBurst * 0.014;
     const botDuelTightness = visibleTarget.isBot ? 0.72 : 1.0;
     const effectiveSpread =
-      (baseSpread * sightFactor * moveFactor * crouchFactor +
-        targetMovePenalty +
-        burstPenalty) *
+      (baseSpread * sightFactor * moveFactor * crouchFactor + targetMovePenalty + burstPenalty) *
       botDuelTightness;
 
     const yawErr = this._sampleSpreadAngle(effectiveSpread);
@@ -3755,8 +3740,7 @@ export class DedicatedMatchEngine {
 
   _tickBots(dt) {
     const canAct =
-      this.match.phase === ROUND_PHASE.LIVE ||
-      this.match.phase === ROUND_PHASE.BOMB_PLANTED;
+      this.match.phase === ROUND_PHASE.LIVE || this.match.phase === ROUND_PHASE.BOMB_PLANTED;
 
     // Handle non-competitive respawns first
     if (this.mode !== GAME_MODE.COMPETITIVE && this.match.phase === ROUND_PHASE.LIVE) {
@@ -4162,7 +4146,11 @@ export class DedicatedMatchEngine {
       const now = Date.now();
       const dt = Math.min(0.15, Math.max(0.005, (now - this._lastTickMs) / 1000));
       this._lastTickMs = now;
-      this.tick(dt);
+      try {
+        this.tick(dt);
+      } catch (err) {
+        console.error('[Dedicated] Simulation tick error:', err?.message || err);
+      }
     }, intervalMs);
     if (typeof this._intervalId.unref === 'function') {
       this._intervalId.unref();

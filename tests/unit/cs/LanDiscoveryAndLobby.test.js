@@ -954,4 +954,242 @@ describe('Authoritative LAN Lobby Protocol & Match Relays', () => {
     const parsed = JSON.parse(body);
     expect(Array.isArray(parsed.servers)).toBe(true);
   });
+
+  it('handles coalesced upgrade head frames, RFC 6455 Ping->Pong, fragmented text frames, and never drops critical round events during high-rate firefight bursts', async () => {
+    const server = createLanServer({ getIps: () => ['127.0.0.1'], countdownSeconds: 0 });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+
+    const opened = [];
+    const buildMaskedRawFrame = ({ fin = true, opcode = 0x1, payload }) => {
+      const buf = Buffer.isBuffer(payload) ? payload : Buffer.from(String(payload), 'utf8');
+      const mask = Buffer.from([0x12, 0x34, 0x56, 0x78]);
+      const b0 = (fin ? 0x80 : 0x00) | (opcode & 0x0f);
+      let header;
+      if (buf.length < 126) {
+        header = Buffer.alloc(6);
+        header[0] = b0;
+        header[1] = 0x80 | buf.length;
+        mask.copy(header, 2);
+      } else {
+        header = Buffer.alloc(8);
+        header[0] = b0;
+        header[1] = 0x80 | 126;
+        header.writeUInt16BE(buf.length, 2);
+        mask.copy(header, 4);
+      }
+      const masked = Buffer.alloc(buf.length);
+      for (let i = 0; i < buf.length; i++) {
+        masked[i] = buf[i] ^ mask[i % 4];
+      }
+      return Buffer.concat([header, masked]);
+    };
+
+    try {
+      const { port } = server.address();
+
+      // 1. Coalesced upgrade request + hello frame sent in one TCP write -> server must process head!
+      const host = await new Promise((resolve, reject) => {
+        const socket = net.createConnection({ host: '127.0.0.1', port });
+        const messages = [];
+        const pongs = [];
+        const waiters = [];
+        let upgraded = false;
+        let rxBuf = Buffer.alloc(0);
+
+        const pushMsg = (msg) => {
+          const idx = messages.length;
+          messages.push(msg);
+          for (let i = waiters.length - 1; i >= 0; i--) {
+            const w = waiters[i];
+            if (idx >= w.fromIndex && w.pred(msg)) {
+              waiters.splice(i, 1);
+              clearTimeout(w.timer);
+              w.resolve(msg);
+            }
+          }
+        };
+
+        socket.on('error', reject);
+        socket.on('connect', () => {
+          const key = crypto.randomBytes(16).toString('base64');
+          const upgradeReq = Buffer.from(
+            [
+              'GET / HTTP/1.1',
+              `Host: 127.0.0.1:${port}`,
+              'Upgrade: websocket',
+              'Connection: Upgrade',
+              `Sec-WebSocket-Key: ${key}`,
+              'Sec-WebSocket-Version: 13',
+              '\r\n',
+            ].join('\r\n'),
+            'utf8'
+          );
+          const helloFrame = buildMaskedRawFrame({
+            fin: true,
+            opcode: 0x1,
+            payload: JSON.stringify({ type: 'hello', name: 'CoalescedHost' }),
+          });
+          socket.write(Buffer.concat([upgradeReq, helloFrame]));
+        });
+
+        socket.on('data', (chunk) => {
+          rxBuf = Buffer.concat([rxBuf, chunk]);
+          if (!upgraded) {
+            const headerEnd = rxBuf.indexOf('\r\n\r\n');
+            if (headerEnd === -1) {
+              return;
+            }
+            upgraded = true;
+            rxBuf = rxBuf.subarray(headerEnd + 4);
+            resolve({
+              socket,
+              messages,
+              pongs,
+              mark: () => messages.length,
+              send: (obj) => sendMaskedTextFrame(socket, obj),
+              waitFor: (pred, { fromIndex = 0, timeoutMs = 2000 } = {}) => {
+                for (let i = fromIndex; i < messages.length; i++) {
+                  if (pred(messages[i])) {
+                    return Promise.resolve(messages[i]);
+                  }
+                }
+                return new Promise((res, rej) => {
+                  const entry = { pred, fromIndex, resolve: res, timer: null };
+                  entry.timer = setTimeout(() => {
+                    const idx = waiters.indexOf(entry);
+                    if (idx !== -1) {
+                      waiters.splice(idx, 1);
+                    }
+                    rej(new Error('Timed out waiting for WS message'));
+                  }, timeoutMs);
+                  waiters.push(entry);
+                });
+              },
+              close: () =>
+                new Promise((res) => {
+                  if (socket.destroyed) {
+                    res();
+                    return;
+                  }
+                  socket.once('close', () => res());
+                  socket.destroy();
+                }),
+            });
+          }
+
+          while (rxBuf.length >= 2) {
+            const opcode = rxBuf[0] & 0x0f;
+            let len = rxBuf[1] & 0x7f;
+            let offset = 2;
+            if (len === 126) {
+              if (rxBuf.length < 4) {
+                break;
+              }
+              len = rxBuf.readUInt16BE(2);
+              offset = 4;
+            } else if (len === 127) {
+              if (rxBuf.length < 10) {
+                break;
+              }
+              len = Number(rxBuf.readBigUInt64BE(2));
+              offset = 10;
+            }
+            if (rxBuf.length < offset + len) {
+              break;
+            }
+            const payload = rxBuf.subarray(offset, offset + len);
+            rxBuf = rxBuf.subarray(offset + len);
+            if (opcode === 0x1) {
+              pushMsg(JSON.parse(payload.toString('utf8')));
+            } else if (opcode === 0x0a) {
+              pongs.push(payload.toString('utf8'));
+            }
+          }
+        });
+      });
+      opened.push(host);
+
+      // Coalesced hello must have renamed the host cleanly
+      const renamedLobby = await host.waitFor(
+        (m) => m.type === 'lobby_state' && m.lobby.players.some((p) => p.name === 'CoalescedHost')
+      );
+      expect(renamedLobby.lobby.players[0].name).toBe('CoalescedHost');
+
+      // 2. Client Ping (0x9) -> Server responds Pong (0xA) with exact payload!
+      host.socket.write(buildMaskedRawFrame({ fin: true, opcode: 0x9, payload: 'ping42' }));
+      await new Promise((r) => setTimeout(r, 80));
+      expect(host.pongs).toContain('ping42');
+
+      // 3. Fragmented text frame (FIN=0 opcode=0x1, followed by FIN=1 opcode=0x0) -> reassembled cleanly!
+      const fragJson = JSON.stringify({
+        type: 'update_settings',
+        settings: { botMode: 'fill_teams', teamSize: 4 },
+      });
+      const splitIdx = Math.floor(fragJson.length / 2);
+      const frag1 = buildMaskedRawFrame({
+        fin: false,
+        opcode: 0x1,
+        payload: fragJson.slice(0, splitIdx),
+      });
+      const frag2 = buildMaskedRawFrame({
+        fin: true,
+        opcode: 0x0,
+        payload: fragJson.slice(splitIdx),
+      });
+      const mFrag = host.mark();
+      host.socket.write(frag1);
+      host.socket.write(frag2);
+      const updated = await host.waitFor(
+        (m) =>
+          m.type === 'lobby_state' &&
+          m.lobby.settings.botMode === 'fill_teams' &&
+          m.lobby.settings.teamSize === 4,
+        { fromIndex: mFrag }
+      );
+      expect(updated.lobby.settings.teamSize).toBe(4);
+
+      // 4. High-rate firefight burst (>120 bot_shoot packets in <50ms) + critical round_end/round_start -> NEVER dropped!
+      const guest = await connectRawWs(port);
+      opened.push(guest);
+      await guest.waitFor((m) => m.type === 'welcome');
+      host.send({ type: 'launch_match', skipCountdown: true });
+      await guest.waitFor((m) => m.type === 'match_start');
+
+      const gMark = guest.mark();
+      for (let i = 0; i < 120; i++) {
+        host.send({
+          type: 'bot_shoot',
+          botId: 'bot_ct_0',
+          weaponId: 'm4a4',
+          origin: { x: 0, y: 1.5, z: 0 },
+          end: { x: 0, y: 1.5, z: 10 },
+        });
+      }
+      host.send({
+        type: 'round_end',
+        winnerTeam: 'CT',
+        reason: 'elimination',
+        score: { CT: 1, T: 0 },
+      });
+      host.send({
+        type: 'round_start',
+        roundNumber: 2,
+        phase: 'freeze',
+        phaseTimer: 6,
+        score: { CT: 1, T: 0 },
+      });
+
+      const guestRoundEnd = await guest.waitFor((m) => m.type === 'round_end', {
+        fromIndex: gMark,
+      });
+      const guestRoundStart = await guest.waitFor(
+        (m) => m.type === 'round_start' && m.roundNumber === 2,
+        { fromIndex: gMark }
+      );
+      expect(guestRoundEnd.winnerTeam).toBe('CT');
+      expect(guestRoundStart.roundNumber).toBe(2);
+    } finally {
+      await closeServerCleanly(server, opened);
+    }
+  });
 });

@@ -92,7 +92,11 @@ function sanitizeLobbyName(value, fallback) {
   if (typeof value !== 'string') {
     return fallback;
   }
-  const cleaned = value.replace(/[\r\n\t]+/g, ' ').trim().slice(0, 32).trim();
+  const cleaned = value
+    .replace(/[\r\n\t]+/g, ' ')
+    .trim()
+    .slice(0, 32)
+    .trim();
   return cleaned || fallback;
 }
 
@@ -231,6 +235,37 @@ export function sanitizeLobbySettings(partial = {}, current = DEFAULT_LOBBY_SETT
   return next;
 }
 
+const CRITICAL_MESSAGE_TYPES = new Set([
+  'hello',
+  'set_profile',
+  'select_team',
+  'set_ready',
+  'update_settings',
+  'balance_teams',
+  'launch_match',
+  'cancel_launch',
+  'return_to_lobby',
+  'round_start',
+  'round_end',
+  'match_end',
+  'player_killed',
+  'bomb_event',
+  'grenade_throw',
+  'hit_peer',
+  'hit_bot',
+  'bot_hit_ack',
+  'vote_cast',
+]);
+
+function encodeControlFrame(opcode, payloadBuf = Buffer.alloc(0)) {
+  const payload = Buffer.isBuffer(payloadBuf) ? payloadBuf : Buffer.from(payloadBuf || '');
+  const len = Math.min(125, payload.length);
+  const header = Buffer.alloc(2);
+  header[0] = 0x80 | (opcode & 0x0f);
+  header[1] = len;
+  return len > 0 ? Buffer.concat([header, payload.subarray(0, len)]) : header;
+}
+
 function encodeFrame(text) {
   const payload = Buffer.from(text, 'utf8');
   const len = payload.length;
@@ -264,12 +299,13 @@ function sendJSON(socket, data) {
   }
 }
 
-function parseFrames(buffer, maxFrameBytes = 16384) {
+function parseFrames(buffer, maxFrameBytes = 131072, fragState = null) {
   const messages = [];
   let offset = 0;
   while (offset + 2 <= buffer.length) {
     const b0 = buffer[offset];
     const b1 = buffer[offset + 1];
+    const fin = (b0 & 0x80) !== 0;
     const opcode = b0 & 0x0f;
     const masked = (b1 & 0x80) !== 0;
     let payloadLen = b1 & 0x7f;
@@ -306,10 +342,65 @@ function parseFrames(buffer, maxFrameBytes = 16384) {
         unmasked[i] = payload[i] ^ mask[i % 4];
       }
       payload = unmasked;
+    } else {
+      payload = Buffer.from(payload);
     }
 
-    messages.push({ opcode, text: payload.toString('utf8') });
     offset = cursor + maskLen + payloadLen;
+
+    // Control frames (Close 0x8, Ping 0x9, Pong 0xA) may arrive interleaved with fragments
+    if (opcode >= 0x8) {
+      messages.push({ opcode, payload, text: payload.toString('utf8') });
+      continue;
+    }
+
+    // Reassemble fragmented data frames (FIN === 0 followed by continuation opcode 0x0)
+    if (fragState) {
+      if (opcode === 0x0) {
+        if (!fragState.active) {
+          continue;
+        }
+        fragState.totalBytes += payload.length;
+        if (fragState.totalBytes > maxFrameBytes) {
+          fragState.active = false;
+          fragState.opcode = 0;
+          fragState.chunks = [];
+          fragState.totalBytes = 0;
+          return { messages, remaining: Buffer.alloc(0), error: 'FRAME_TOO_LARGE' };
+        }
+        fragState.chunks.push(payload);
+        if (fin) {
+          const assembled = Buffer.concat(fragState.chunks);
+          const resolvedOpcode = fragState.opcode;
+          fragState.active = false;
+          fragState.opcode = 0;
+          fragState.chunks = [];
+          fragState.totalBytes = 0;
+          messages.push({
+            opcode: resolvedOpcode,
+            payload: assembled,
+            text: assembled.toString('utf8'),
+          });
+        }
+        continue;
+      }
+
+      if (!fin) {
+        fragState.active = true;
+        fragState.opcode = opcode;
+        fragState.chunks = [payload];
+        fragState.totalBytes = payload.length;
+        continue;
+      }
+
+      // Fresh complete unfragmented data frame resets any stale partial buffer
+      fragState.active = false;
+      fragState.opcode = 0;
+      fragState.chunks = [];
+      fragState.totalBytes = 0;
+    }
+
+    messages.push({ opcode, payload, text: payload.toString('utf8') });
   }
   return { messages, remaining: buffer.subarray(offset), error: null };
 }
@@ -399,7 +490,8 @@ export function getLocalIPs(networkInterfacesFn = os.networkInterfaces) {
  */
 export function buildServerInfo({ port = DEFAULT_PORT, ips = null, players = 0 } = {}) {
   const numericPort = Number(port);
-  const resolvedPort = Number.isInteger(numericPort) && numericPort >= 0 ? numericPort : DEFAULT_PORT;
+  const resolvedPort =
+    Number.isInteger(numericPort) && numericPort >= 0 ? numericPort : DEFAULT_PORT;
 
   const rawIps = Array.isArray(ips) ? ips : getLocalIPs();
   const resolvedIps = [];
@@ -416,7 +508,9 @@ export function buildServerInfo({ port = DEFAULT_PORT, ips = null, players = 0 }
   const wsUrl = `ws://${hostPort}`;
   const localWsUrl = `ws://localhost:${resolvedPort}`;
   const numericPlayers = Number(players);
-  const resolvedPlayers = Number.isFinite(numericPlayers) ? Math.max(0, Math.floor(numericPlayers)) : 0;
+  const resolvedPlayers = Number.isFinite(numericPlayers)
+    ? Math.max(0, Math.floor(numericPlayers))
+    : 0;
 
   return {
     service: SERVICE_NAME,
@@ -456,7 +550,7 @@ export function createLanServer({
   mrFormat = 6,
   difficulty = 'regular',
   maxPlayers = 16,
-  maxFrameBytes = 16384,
+  maxFrameBytes = 131072,
   voteDurationMs = 20000,
   voteCooldownMs = 15000,
   intermissionDuration = 6,
@@ -479,7 +573,7 @@ export function createLanServer({
   const resolvedMaxFrameBytes =
     Number.isInteger(Number(maxFrameBytes)) && Number(maxFrameBytes) >= 512
       ? Number(maxFrameBytes)
-      : 16384;
+      : 131072;
 
   const resolvedServerId =
     typeof serverId === 'string' && serverId.trim()
@@ -487,7 +581,9 @@ export function createLanServer({
       : `srv_${crypto.randomBytes(5).toString('hex')}`;
 
   const resolvedCountdownSeconds =
-    Number.isInteger(countdownSeconds) && countdownSeconds >= 0 ? Math.min(10, countdownSeconds) : 3;
+    Number.isInteger(countdownSeconds) && countdownSeconds >= 0
+      ? Math.min(10, countdownSeconds)
+      : 3;
   const resolvedCountdownIntervalMs =
     Number.isFinite(countdownIntervalMs) && countdownIntervalMs >= 10
       ? Math.round(countdownIntervalMs)
@@ -496,7 +592,9 @@ export function createLanServer({
   const mergedInitialSettings = {
     ...(initialSettings && typeof initialSettings === 'object' ? initialSettings : {}),
     ...(lobbyName ? { lobbyName } : {}),
-    ...(isDedicated ? { botMode: 'fill_teams', allowMidMatchJoin: true, mrFormat, difficulty } : {}),
+    ...(isDedicated
+      ? { botMode: 'fill_teams', allowMidMatchJoin: true, mrFormat, difficulty }
+      : {}),
   };
 
   let hasCustomLobbyName = Boolean(
@@ -522,7 +620,8 @@ export function createLanServer({
     : null;
 
   const connectLimiter = new RateLimiter({ windowMs: 10000, maxHits: 100 });
-  const messageLimiter = new RateLimiter({ windowMs: 1000, maxHits: 80 });
+  const messageLimiter = new RateLimiter({ windowMs: 1000, maxHits: 400 });
+  const criticalLimiter = new RateLimiter({ windowMs: 1000, maxHits: 2000 });
   const chatLimiter = new RateLimiter({ windowMs: 5000, maxHits: 12 });
   const voteManager = new VoteManager({
     durationMs: voteDurationMs,
@@ -1279,7 +1378,7 @@ export function createLanServer({
         const forwardedProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
         const isHttps = Boolean(
           forwardedProto.includes('https') ||
-            (activeWanBaseUrl && activeWanBaseUrl.startsWith('https:'))
+          (activeWanBaseUrl && activeWanBaseUrl.startsWith('https:'))
         );
         const wanSelf = buildSelfDiscoveredEntry({
           includeWanInvite,
@@ -1384,7 +1483,7 @@ export function createLanServer({
     res.end(JSON.stringify({ error: 'Not Found' }));
   });
 
-  server.on('upgrade', (req, socket) => {
+  server.on('upgrade', (req, socket, head) => {
     const key = req.headers['sec-websocket-key'];
     if (!key) {
       socket.destroy();
@@ -1418,6 +1517,15 @@ export function createLanServer({
       );
       socket.destroy();
       return;
+    }
+
+    // Disable Node HTTP idle timeouts & Nagle buffering on live gameplay WebSockets
+    try {
+      socket.setTimeout(0);
+      socket.setNoDelay(true);
+      socket.setKeepAlive(true, 15000);
+    } catch {
+      // Safe fallback for mock sockets in unit tests
     }
 
     const accept = crypto
@@ -1456,7 +1564,8 @@ export function createLanServer({
         pos: { ...dedicatedJoinInfo.spawnPos },
         yaw: dedicatedJoinInfo.yaw || 0,
         pitch: 0,
-        weaponId: dedicatedJoinInfo.weaponId || (dedicatedJoinInfo.team === 'CT' ? 'usps' : 'glock'),
+        weaponId:
+          dedicatedJoinInfo.weaponId || (dedicatedJoinInfo.team === 'CT' ? 'usps' : 'glock'),
         hp: dedicatedJoinInfo.hp,
         alive: Boolean(dedicatedJoinInfo.aliveNow),
         isCrouching: false,
@@ -1540,12 +1649,15 @@ export function createLanServer({
     broadcastLobbyState(clientId);
 
     let rxBuf = Buffer.alloc(0);
+    const fragState = { active: false, opcode: 0, chunks: [], totalBytes: 0 };
 
     const cleanup = () => {
       if (!clients.has(clientId)) {
         return;
       }
+      const departedName = client.name || clientId;
       const wasHost = !isDedicated && lobby.hostId === clientId;
+      let promotedHostName = null;
       clients.delete(clientId);
 
       if (isDedicated && engine) {
@@ -1560,6 +1672,7 @@ export function createLanServer({
       } else if (wasHost) {
         const nextHost = clients.values().next().value || null;
         lobby.hostId = nextHost ? nextHost.id : null;
+        promotedHostName = nextHost ? nextHost.name : null;
         if (lobby.phase === 'countdown') {
           clearCountdown();
           lobby.phase = 'lobby';
@@ -1582,10 +1695,16 @@ export function createLanServer({
       broadcast({ type: 'peer_leave', id: clientId });
       if (clients.size > 0) {
         broadcastLobbyState();
+        if (wasHost && promotedHostName && lobby.phase === 'playing') {
+          broadcastSystemChat(`${departedName} disconnected — ${promotedHostName} is now Host.`);
+        }
       }
     };
 
-    socket.on('data', (chunk) => {
+    const processChunk = (chunk) => {
+      if (!chunk || chunk.length === 0) {
+        return;
+      }
       rxBuf = Buffer.concat([rxBuf, chunk]);
       if (rxBuf.length > resolvedMaxFrameBytes * 4) {
         try {
@@ -1598,7 +1717,7 @@ export function createLanServer({
         return;
       }
 
-      const { messages, remaining, error } = parseFrames(rxBuf, resolvedMaxFrameBytes);
+      const { messages, remaining, error } = parseFrames(rxBuf, resolvedMaxFrameBytes, fragState);
       if (error === 'FRAME_TOO_LARGE') {
         try {
           socket.write(Buffer.from([0x88, 0x02, 0x03, 0xf1]));
@@ -1624,10 +1743,22 @@ export function createLanServer({
           }
           return;
         }
-        if (m.opcode !== 0x1) {
+        if (m.opcode === 0x9) {
+          // RFC 6455 §5.5.3: reply Pong (0xA) echoing Ping payload immediately
+          try {
+            if (!socket.destroyed) {
+              socket.write(encodeControlFrame(0x0a, m.payload));
+            }
+          } catch {
+            // ignore
+          }
           continue;
         }
-        if (!messageLimiter.allow(clientId)) {
+        if (m.opcode === 0x0a) {
+          // Pong reply from client heartbeat
+          continue;
+        }
+        if (m.opcode !== 0x1) {
           continue;
         }
         let msg;
@@ -1639,213 +1770,279 @@ export function createLanServer({
         if (!msg || typeof msg !== 'object') {
           continue;
         }
+        const isCritical = CRITICAL_MESSAGE_TYPES.has(msg.type);
+        if (isCritical) {
+          if (!criticalLimiter.allow(clientId)) {
+            continue;
+          }
+        } else if (!messageLimiter.allow(clientId)) {
+          continue;
+        }
 
-        if (msg.type === 'hello') {
-          client.name = sanitizePlayerName(msg.name, client.name);
-          if (isDedicated && engine) {
-            const h = engine.humans.get(clientId);
-            if (h) {
-              h.name = client.name;
+        try {
+          if (msg.type === 'hello') {
+            client.name = sanitizePlayerName(msg.name, client.name);
+            if (isDedicated && engine) {
+              const h = engine.humans.get(clientId);
+              if (h) {
+                h.name = client.name;
+              }
+            } else {
+              if (VALID_TEAMS.has(msg.team)) {
+                client.team = msg.team;
+                if (client.team === 'SPEC') {
+                  client.ready = false;
+                  client.alive = false;
+                }
+              }
+              recomputeSpawnSlots();
+
+              if (
+                client.id === lobby.hostId &&
+                !hasCustomLobbyName &&
+                lobby.settings.lobbyName === DEFAULT_LOBBY_SETTINGS.lobbyName &&
+                client.name &&
+                !client.name.startsWith('Player_p_')
+              ) {
+                lobby.settings = sanitizeLobbySettings(
+                  { lobbyName: `${client.name}'s Lobby` },
+                  lobby.settings
+                );
+              }
             }
-          } else {
-            if (VALID_TEAMS.has(msg.team)) {
+
+            broadcast(
+              {
+                type: 'peer_info',
+                id: client.id,
+                name: client.name,
+                team: client.team,
+                spawnSlot: client.spawnSlot,
+              },
+              clientId
+            );
+            broadcastLobbyState();
+          } else if (msg.type === 'set_profile') {
+            applyClientRename(client, msg.name, { announceInMatch: true });
+          } else if (msg.type === 'select_team') {
+            if (!VALID_TEAMS.has(msg.team)) {
+              sendJSON(client.socket, {
+                type: 'lobby_error',
+                code: 'INVALID_TEAM',
+                action: 'select_team',
+                message: 'Team must be CT, T, or SPEC.',
+              });
+              continue;
+            }
+            if (isDedicated && engine) {
+              const res = engine.switchHumanTeam(client.id, msg.team);
+              if (!res.ok) {
+                sendJSON(client.socket, {
+                  type: 'lobby_error',
+                  code: 'TEAM_SWITCH_FAILED',
+                  action: 'select_team',
+                  message: res.reason || 'Unable to switch team.',
+                });
+                continue;
+              }
+              syncClientsFromEngine();
+              lobby.matchState = engine.getMatchSnapshot();
+            } else {
               client.team = msg.team;
               if (client.team === 'SPEC') {
                 client.ready = false;
                 client.alive = false;
+              } else if (lobby.phase === 'lobby' || lobby.phase === 'countdown') {
+                client.alive = true;
               }
+              recomputeSpawnSlots();
             }
-            recomputeSpawnSlots();
-
-            if (
-              client.id === lobby.hostId &&
-              !hasCustomLobbyName &&
-              lobby.settings.lobbyName === DEFAULT_LOBBY_SETTINGS.lobbyName &&
-              client.name &&
-              !client.name.startsWith('Player_p_')
-            ) {
-              lobby.settings = sanitizeLobbySettings(
-                { lobbyName: `${client.name}'s Lobby` },
-                lobby.settings
-              );
-            }
-          }
-
-          broadcast(
-            {
-              type: 'peer_info',
-              id: client.id,
-              name: client.name,
-              team: client.team,
-              spawnSlot: client.spawnSlot,
-            },
-            clientId
-          );
-          broadcastLobbyState();
-        } else if (msg.type === 'set_profile') {
-          applyClientRename(client, msg.name, { announceInMatch: true });
-        } else if (msg.type === 'select_team') {
-          if (!VALID_TEAMS.has(msg.team)) {
-            sendJSON(client.socket, {
-              type: 'lobby_error',
-              code: 'INVALID_TEAM',
-              action: 'select_team',
-              message: 'Team must be CT, T, or SPEC.',
-            });
-            continue;
-          }
-          if (isDedicated && engine) {
-            const res = engine.switchHumanTeam(client.id, msg.team);
-            if (!res.ok) {
-              sendJSON(client.socket, {
-                type: 'lobby_error',
-                code: 'TEAM_SWITCH_FAILED',
-                action: 'select_team',
-                message: res.reason || 'Unable to switch team.',
-              });
+            broadcast(
+              {
+                type: 'peer_info',
+                id: client.id,
+                name: client.name,
+                team: client.team,
+                spawnSlot: client.spawnSlot,
+              },
+              clientId
+            );
+            broadcastLobbyState();
+          } else if (msg.type === 'set_ready') {
+            client.ready = client.team === 'SPEC' ? false : Boolean(msg.ready);
+            broadcastLobbyState();
+          } else if (msg.type === 'game_chat') {
+            if (!chatLimiter.allow(clientId)) {
+              sendSystemChatToClient(client, 'You are sending chat messages too quickly.');
               continue;
             }
-            syncClientsFromEngine();
-            lobby.matchState = engine.getMatchSnapshot();
-          } else {
-            client.team = msg.team;
-            if (client.team === 'SPEC') {
-              client.ready = false;
-              client.alive = false;
-            } else if (lobby.phase === 'lobby' || lobby.phase === 'countdown') {
-              client.alive = true;
+            const text = String(msg.text || '')
+              .replace(/[\r\n]+/g, ' ')
+              .trim()
+              .slice(0, 160);
+            if (!text) {
+              continue;
             }
-            recomputeSpawnSlots();
-          }
-          broadcast(
-            {
-              type: 'peer_info',
-              id: client.id,
-              name: client.name,
+            if (text.startsWith('/')) {
+              handleSlashCommand(client, text);
+              continue;
+            }
+            const channel = msg.channel === 'team' ? 'team' : 'all';
+            const payload = {
+              type: 'game_chat',
+              fromId: client.id,
+              fromName: client.name,
               team: client.team,
-              spawnSlot: client.spawnSlot,
-            },
-            clientId
-          );
-          broadcastLobbyState();
-        } else if (msg.type === 'set_ready') {
-          client.ready = client.team === 'SPEC' ? false : Boolean(msg.ready);
-          broadcastLobbyState();
-        } else if (msg.type === 'game_chat') {
-          if (!chatLimiter.allow(clientId)) {
-            sendSystemChatToClient(client, 'You are sending chat messages too quickly.');
-            continue;
-          }
-          const text = String(msg.text || '')
-            .replace(/[\r\n]+/g, ' ')
-            .trim()
-            .slice(0, 160);
-          if (!text) {
-            continue;
-          }
-          if (text.startsWith('/')) {
-            handleSlashCommand(client, text);
-            continue;
-          }
-          const channel = msg.channel === 'team' ? 'team' : 'all';
-          const payload = {
-            type: 'game_chat',
-            fromId: client.id,
-            fromName: client.name,
-            team: client.team,
-            channel,
-            isSystem: false,
-            text,
-            ts: Date.now(),
-          };
-          if (channel === 'team') {
-            const frame = encodeFrame(JSON.stringify(payload));
-            for (const c of clients.values()) {
-              if (c.team === client.team && !c.socket.destroyed) {
-                try {
-                  c.socket.write(frame);
-                } catch {
-                  // ignore
+              channel,
+              isSystem: false,
+              text,
+              ts: Date.now(),
+            };
+            if (channel === 'team') {
+              const frame = encodeFrame(JSON.stringify(payload));
+              for (const c of clients.values()) {
+                if (c.team === client.team && !c.socket.destroyed) {
+                  try {
+                    c.socket.write(frame);
+                  } catch {
+                    // ignore
+                  }
                 }
               }
+            } else {
+              broadcast(payload);
             }
-          } else {
-            broadcast(payload);
-          }
-        } else if (msg.type === 'lobby_chat') {
-          if (!chatLimiter.allow(clientId)) {
-            continue;
-          }
-          const text = String(msg.text || '')
-            .replace(/[\r\n]+/g, ' ')
-            .trim()
-            .slice(0, 160);
-          if (!text) {
-            continue;
-          }
-          if (text.startsWith('/')) {
-            handleSlashCommand(client, text);
-            continue;
-          }
-          broadcast({
-            type: 'lobby_chat',
-            fromId: client.id,
-            fromName: client.name,
-            team: client.team,
-            text,
-            ts: Date.now(),
-          });
-        } else if (msg.type === 'vote_cast') {
-          handleVoteCast(client, msg.choice);
-        } else if (msg.type === 'update_settings') {
-          if (!requireHost(client, 'update_settings')) {
-            continue;
-          }
-          const patch =
-            msg.settings && typeof msg.settings === 'object' ? msg.settings : msg;
-          if (typeof patch.lobbyName === 'string' && patch.lobbyName.trim()) {
-            hasCustomLobbyName = true;
-          }
-          lobby.settings = sanitizeLobbySettings(patch, lobby.settings);
-          broadcastLobbyState();
-        } else if (msg.type === 'balance_teams') {
-          if (!requireHost(client, 'balance_teams')) {
-            continue;
-          }
-          const active = Array.from(clients.values()).filter((c) => c.team !== 'SPEC');
-          const ctList = active.filter((c) => c.team === 'CT');
-          const tList = active.filter((c) => c.team === 'T');
-          const changed = [];
-
-          while (ctList.length > tList.length + 1) {
-            const moved = ctList.pop();
-            moved.team = 'T';
-            tList.push(moved);
-            changed.push(moved);
-          }
-          while (tList.length > ctList.length + 1) {
-            const moved = tList.pop();
-            moved.team = 'CT';
-            ctList.push(moved);
-            changed.push(moved);
-          }
-
-          recomputeSpawnSlots();
-          for (const moved of changed) {
+          } else if (msg.type === 'lobby_chat') {
+            if (!chatLimiter.allow(clientId)) {
+              continue;
+            }
+            const text = String(msg.text || '')
+              .replace(/[\r\n]+/g, ' ')
+              .trim()
+              .slice(0, 160);
+            if (!text) {
+              continue;
+            }
+            if (text.startsWith('/')) {
+              handleSlashCommand(client, text);
+              continue;
+            }
             broadcast({
-              type: 'peer_info',
-              id: moved.id,
-              name: moved.name,
-              team: moved.team,
-              spawnSlot: moved.spawnSlot,
+              type: 'lobby_chat',
+              fromId: client.id,
+              fromName: client.name,
+              team: client.team,
+              text,
+              ts: Date.now(),
             });
-          }
-          broadcastLobbyState();
-        } else if (msg.type === 'launch_match') {
-          if (!requireHost(client, 'launch_match')) {
-            continue;
-          }
-          if (msg.cancel === true) {
+          } else if (msg.type === 'vote_cast') {
+            handleVoteCast(client, msg.choice);
+          } else if (msg.type === 'update_settings') {
+            if (!requireHost(client, 'update_settings')) {
+              continue;
+            }
+            const patch = msg.settings && typeof msg.settings === 'object' ? msg.settings : msg;
+            if (typeof patch.lobbyName === 'string' && patch.lobbyName.trim()) {
+              hasCustomLobbyName = true;
+            }
+            lobby.settings = sanitizeLobbySettings(patch, lobby.settings);
+            broadcastLobbyState();
+          } else if (msg.type === 'balance_teams') {
+            if (!requireHost(client, 'balance_teams')) {
+              continue;
+            }
+            const active = Array.from(clients.values()).filter((c) => c.team !== 'SPEC');
+            const ctList = active.filter((c) => c.team === 'CT');
+            const tList = active.filter((c) => c.team === 'T');
+            const changed = [];
+
+            while (ctList.length > tList.length + 1) {
+              const moved = ctList.pop();
+              moved.team = 'T';
+              tList.push(moved);
+              changed.push(moved);
+            }
+            while (tList.length > ctList.length + 1) {
+              const moved = tList.pop();
+              moved.team = 'CT';
+              ctList.push(moved);
+              changed.push(moved);
+            }
+
+            recomputeSpawnSlots();
+            for (const moved of changed) {
+              broadcast({
+                type: 'peer_info',
+                id: moved.id,
+                name: moved.name,
+                team: moved.team,
+                spawnSlot: moved.spawnSlot,
+              });
+            }
+            broadcastLobbyState();
+          } else if (msg.type === 'launch_match') {
+            if (!requireHost(client, 'launch_match')) {
+              continue;
+            }
+            if (msg.cancel === true) {
+              if (lobby.phase === 'countdown') {
+                clearCountdown();
+                lobby.phase = 'lobby';
+                lobby.countdown = 0;
+                broadcast({ type: 'lobby_countdown', seconds: 0, cancelled: true });
+                broadcastLobbyState();
+              }
+              continue;
+            }
+            if (lobby.phase === 'countdown') {
+              continue;
+            }
+
+            const requestedSeconds =
+              msg.skipCountdown === true
+                ? 0
+                : Number.isInteger(msg.countdownSeconds) && msg.countdownSeconds >= 0
+                  ? Math.min(10, msg.countdownSeconds)
+                  : resolvedCountdownSeconds;
+
+            if (requestedSeconds === 0) {
+              executeMatchLaunch();
+            } else {
+              clearCountdown();
+              lobby.phase = 'countdown';
+              lobby.countdown = requestedSeconds;
+              broadcast({
+                type: 'lobby_countdown',
+                seconds: lobby.countdown,
+                settings: { ...lobby.settings },
+              });
+              broadcastLobbyState();
+
+              countdownTimer = setInterval(() => {
+                if (clients.size === 0 || !clients.has(lobby.hostId)) {
+                  clearCountdown();
+                  lobby.phase = 'lobby';
+                  lobby.countdown = 0;
+                  broadcastLobbyState();
+                  return;
+                }
+                lobby.countdown -= 1;
+                if (lobby.countdown <= 0) {
+                  executeMatchLaunch();
+                } else {
+                  broadcast({
+                    type: 'lobby_countdown',
+                    seconds: lobby.countdown,
+                    settings: { ...lobby.settings },
+                  });
+                  broadcastLobbyState();
+                }
+              }, resolvedCountdownIntervalMs);
+            }
+          } else if (msg.type === 'cancel_launch') {
+            if (!requireHost(client, 'cancel_launch')) {
+              continue;
+            }
             if (lobby.phase === 'countdown') {
               clearCountdown();
               lobby.phase = 'lobby';
@@ -1853,327 +2050,277 @@ export function createLanServer({
               broadcast({ type: 'lobby_countdown', seconds: 0, cancelled: true });
               broadcastLobbyState();
             }
-            continue;
-          }
-          if (lobby.phase === 'countdown') {
-            continue;
-          }
-
-          const requestedSeconds =
-            msg.skipCountdown === true
-              ? 0
-              : Number.isInteger(msg.countdownSeconds) && msg.countdownSeconds >= 0
-                ? Math.min(10, msg.countdownSeconds)
-                : resolvedCountdownSeconds;
-
-          if (requestedSeconds === 0) {
-            executeMatchLaunch();
-          } else {
-            clearCountdown();
-            lobby.phase = 'countdown';
-            lobby.countdown = requestedSeconds;
-            broadcast({
-              type: 'lobby_countdown',
-              seconds: lobby.countdown,
-              settings: { ...lobby.settings },
-            });
-            broadcastLobbyState();
-
-            countdownTimer = setInterval(() => {
-              if (clients.size === 0 || !clients.has(lobby.hostId)) {
-                clearCountdown();
-                lobby.phase = 'lobby';
-                lobby.countdown = 0;
-                broadcastLobbyState();
-                return;
-              }
-              lobby.countdown -= 1;
-              if (lobby.countdown <= 0) {
-                executeMatchLaunch();
-              } else {
-                broadcast({
-                  type: 'lobby_countdown',
-                  seconds: lobby.countdown,
-                  settings: { ...lobby.settings },
-                });
-                broadcastLobbyState();
-              }
-            }, resolvedCountdownIntervalMs);
-          }
-        } else if (msg.type === 'cancel_launch') {
-          if (!requireHost(client, 'cancel_launch')) {
-            continue;
-          }
-          if (lobby.phase === 'countdown') {
+          } else if (msg.type === 'return_to_lobby') {
+            if (!requireHost(client, 'return_to_lobby')) {
+              continue;
+            }
             clearCountdown();
             lobby.phase = 'lobby';
             lobby.countdown = 0;
-            broadcast({ type: 'lobby_countdown', seconds: 0, cancelled: true });
+            lobby.matchState = null;
+            for (const c of clients.values()) {
+              c.ready = false;
+              c.hp = 100;
+              c.alive = c.team !== 'SPEC';
+              c.isCrouching = false;
+            }
+            recomputeSpawnSlots();
+            const snap = getLobbySnapshot();
+            broadcast({ type: 'return_to_lobby', lobby: snap });
             broadcastLobbyState();
-          }
-        } else if (msg.type === 'return_to_lobby') {
-          if (!requireHost(client, 'return_to_lobby')) {
-            continue;
-          }
-          clearCountdown();
-          lobby.phase = 'lobby';
-          lobby.countdown = 0;
-          lobby.matchState = null;
-          for (const c of clients.values()) {
-            c.ready = false;
-            c.hp = 100;
-            c.alive = c.team !== 'SPEC';
-            c.isCrouching = false;
-          }
-          recomputeSpawnSlots();
-          const snap = getLobbySnapshot();
-          broadcast({ type: 'return_to_lobby', lobby: snap });
-          broadcastLobbyState();
-        } else if (msg.type === 'match_sync') {
-          if (!requireHost(client, 'match_sync')) {
-            continue;
-          }
-          const { type: _type, ...statePayload } = msg;
-          lobby.matchState = { ...statePayload, updatedAt: Date.now() };
-          broadcast({ ...msg, type: 'match_sync', hostId: client.id }, clientId);
-        } else if (msg.type === 'round_start') {
-          if (!requireHost(client, 'round_start')) {
-            continue;
-          }
-          lobby.phase = 'playing';
-          for (const c of clients.values()) {
-            c.hp = 100;
-            c.alive = c.team !== 'SPEC';
-            c.isCrouching = false;
-          }
-          const { type: _type, ...roundPayload } = msg;
-          lobby.matchState = {
-            ...(lobby.matchState || {}),
-            ...roundPayload,
-            phase: roundPayload.phase || 'freeze',
-            updatedAt: Date.now(),
-          };
-          broadcast({ ...msg, type: 'round_start', hostId: client.id }, clientId);
-        } else if (msg.type === 'round_end') {
-          if (!requireHost(client, 'round_end')) {
-            continue;
-          }
-          if (msg.mvpId && clients.has(msg.mvpId)) {
-            clients.get(msg.mvpId).mvps += 1;
-          }
-          const { type: _type, ...endPayload } = msg;
-          lobby.matchState = {
-            ...(lobby.matchState || {}),
-            ...endPayload,
-            phase: endPayload.phase || 'roundEnd',
-            updatedAt: Date.now(),
-          };
-          broadcast({ ...msg, type: 'round_end', hostId: client.id }, clientId);
-        } else if (msg.type === 'match_end') {
-          if (!requireHost(client, 'match_end')) {
-            continue;
-          }
-          lobby.phase = 'ended';
-          const { type: _type, ...matchEndPayload } = msg;
-          lobby.matchState = {
-            ...(lobby.matchState || {}),
-            ...matchEndPayload,
-            phase: 'matchEnd',
-            updatedAt: Date.now(),
-          };
-          broadcast({ ...msg, type: 'match_end', hostId: client.id }, clientId);
-          broadcastLobbyState();
-        } else if (msg.type === 'bots_sync') {
-          if (!requireHost(client, 'bots_sync')) {
-            continue;
-          }
-          broadcast({ ...msg, type: 'bots_sync', hostId: client.id }, clientId);
-        } else if (msg.type === 'bot_shoot') {
-          if (!requireHost(client, 'bot_shoot')) {
-            continue;
-          }
-          broadcast({ ...msg, type: 'bot_shoot', hostId: client.id }, clientId);
-        } else if (msg.type === 'bot_hit_ack') {
-          if (!requireHost(client, 'bot_hit_ack')) {
-            continue;
-          }
-          const targetId = msg.targetClientId || msg.targetId;
-          const target = targetId ? clients.get(targetId) : null;
-          if (target) {
-            sendJSON(target.socket, {
-              ...msg,
-              type: 'bot_hit_ack',
-              hostId: client.id,
-            });
-          }
-        } else if (msg.type === 'player_killed') {
-          if (isDedicated && engine) {
-            engine.recordHumanKilled({
-              killerId: msg.killerId,
-              killerName: msg.killerName,
-              killerTeam: msg.killerTeam,
-              victimId: msg.victimId,
-              victimName: msg.victimName,
-              victimTeam: msg.victimTeam,
-              weaponId: msg.weaponId,
-              isHeadshot: Boolean(msg.isHeadshot),
-              isWallbang: Boolean(msg.isWallbang),
-              isNoScope: Boolean(msg.isNoScope),
-            });
-          } else {
-            const killer = msg.killerId ? clients.get(msg.killerId) : null;
-            const victim = msg.victimId ? clients.get(msg.victimId) : null;
-            const isSameTeamKill =
-              Boolean(msg.isTeamKill) ||
-              (Boolean(msg.killerTeam && msg.victimTeam) &&
-                msg.killerTeam === msg.victimTeam &&
-                lobby.settings.mode !== 'armsRace');
-
-            if (killer && msg.killerId !== msg.victimId && !isSameTeamKill) {
-              killer.kills += 1;
+          } else if (msg.type === 'match_sync') {
+            if (!requireHost(client, 'match_sync')) {
+              continue;
             }
-            if (victim) {
-              victim.deaths += 1;
-              victim.alive = false;
-              victim.hp = 0;
-              victim.isCrouching = false;
+            const { type: _type, ...statePayload } = msg;
+            lobby.matchState = { ...statePayload, updatedAt: Date.now() };
+            broadcast({ ...msg, type: 'match_sync', hostId: client.id }, clientId);
+          } else if (msg.type === 'round_start') {
+            if (!requireHost(client, 'round_start')) {
+              continue;
             }
-            if (
-              msg.assistId &&
-              clients.has(msg.assistId) &&
-              msg.assistId !== msg.killerId &&
-              msg.assistId !== msg.victimId
-            ) {
-              clients.get(msg.assistId).assists += 1;
+            lobby.phase = 'playing';
+            for (const c of clients.values()) {
+              c.hp = 100;
+              c.alive = c.team !== 'SPEC';
+              c.isCrouching = false;
             }
-            broadcast({ ...msg, type: 'player_killed', reportedBy: client.id }, clientId);
+            const { type: _type, ...roundPayload } = msg;
+            lobby.matchState = {
+              ...(lobby.matchState || {}),
+              ...roundPayload,
+              phase: roundPayload.phase || 'freeze',
+              updatedAt: Date.now(),
+            };
+            broadcast({ ...msg, type: 'round_start', hostId: client.id }, clientId);
+          } else if (msg.type === 'round_end') {
+            if (!requireHost(client, 'round_end')) {
+              continue;
+            }
+            if (msg.mvpId && clients.has(msg.mvpId)) {
+              clients.get(msg.mvpId).mvps += 1;
+            }
+            const { type: _type, ...endPayload } = msg;
+            lobby.matchState = {
+              ...(lobby.matchState || {}),
+              ...endPayload,
+              phase: endPayload.phase || 'roundEnd',
+              updatedAt: Date.now(),
+            };
+            broadcast({ ...msg, type: 'round_end', hostId: client.id }, clientId);
+          } else if (msg.type === 'match_end') {
+            if (!requireHost(client, 'match_end')) {
+              continue;
+            }
+            lobby.phase = 'ended';
+            const { type: _type, ...matchEndPayload } = msg;
+            lobby.matchState = {
+              ...(lobby.matchState || {}),
+              ...matchEndPayload,
+              phase: 'matchEnd',
+              updatedAt: Date.now(),
+            };
+            broadcast({ ...msg, type: 'match_end', hostId: client.id }, clientId);
             broadcastLobbyState();
-          }
-        } else if (msg.type === 'bomb_event') {
-          if (isDedicated && engine) {
-            engine.handleHumanBombEvent({
-              actorId: client.id,
-              action: msg.action || msg.event,
-              siteId: msg.siteId || msg.site || null,
-              pos: msg.pos || null,
-            });
-          } else {
-            broadcast({ ...msg, type: 'bomb_event', actorId: client.id }, clientId);
-          }
-        } else if (msg.type === 'grenade_throw') {
-          broadcast(
-            { ...msg, type: 'grenade_throw', ownerId: client.id, ownerTeam: client.team },
-            clientId
-          );
-        } else if (msg.type === 'hit_bot') {
-          if (isDedicated && engine) {
-            const hitRes = engine.applyHumanHitOnBot({
-              fromId: client.id,
-              fromName: client.name,
-              fromTeam: client.team,
-              botId: msg.botId,
-              weaponId: msg.weaponId,
-              damage: msg.damage,
-              armorDamage: msg.armorDamage || 0,
-              isHeadshot: Boolean(msg.isHeadshot),
-              isWallbang: Boolean(msg.isWallbang),
-              isNoScope: Boolean(msg.isNoScope),
-            });
-            sendJSON(client.socket, {
-              type: 'bot_hit_ack',
-              targetClientId: client.id,
-              botId: msg.botId,
-              ok: hitRes.ok,
-              killed: hitRes.killed,
-              remainingHp: hitRes.hpRemaining,
-              hpRemaining: hitRes.hpRemaining,
-              bot: hitRes.bot,
-            });
-          } else {
-            const hostClient = lobby.hostId ? clients.get(lobby.hostId) : null;
-            if (hostClient) {
-              sendJSON(hostClient.socket, {
+          } else if (msg.type === 'bots_sync') {
+            if (!requireHost(client, 'bots_sync')) {
+              continue;
+            }
+            broadcast({ ...msg, type: 'bots_sync', hostId: client.id }, clientId);
+          } else if (msg.type === 'bot_shoot') {
+            if (!requireHost(client, 'bot_shoot')) {
+              continue;
+            }
+            broadcast({ ...msg, type: 'bot_shoot', hostId: client.id }, clientId);
+          } else if (msg.type === 'bot_hit_ack') {
+            if (!requireHost(client, 'bot_hit_ack')) {
+              continue;
+            }
+            const targetId = msg.targetClientId || msg.targetId;
+            const target = targetId ? clients.get(targetId) : null;
+            if (target) {
+              sendJSON(target.socket, {
                 ...msg,
-                type: 'hit_bot',
+                type: 'bot_hit_ack',
+                hostId: client.id,
+              });
+            }
+          } else if (msg.type === 'player_killed') {
+            if (isDedicated && engine) {
+              engine.recordHumanKilled({
+                killerId: msg.killerId,
+                killerName: msg.killerName,
+                killerTeam: msg.killerTeam,
+                victimId: msg.victimId,
+                victimName: msg.victimName,
+                victimTeam: msg.victimTeam,
+                weaponId: msg.weaponId,
+                isHeadshot: Boolean(msg.isHeadshot),
+                isWallbang: Boolean(msg.isWallbang),
+                isNoScope: Boolean(msg.isNoScope),
+              });
+            } else {
+              const killer = msg.killerId ? clients.get(msg.killerId) : null;
+              const victim = msg.victimId ? clients.get(msg.victimId) : null;
+              const isSameTeamKill =
+                Boolean(msg.isTeamKill) ||
+                (Boolean(msg.killerTeam && msg.victimTeam) &&
+                  msg.killerTeam === msg.victimTeam &&
+                  lobby.settings.mode !== 'armsRace');
+
+              if (killer && msg.killerId !== msg.victimId && !isSameTeamKill) {
+                killer.kills += 1;
+              }
+              if (victim) {
+                victim.deaths += 1;
+                victim.alive = false;
+                victim.hp = 0;
+                victim.isCrouching = false;
+              }
+              if (
+                msg.assistId &&
+                clients.has(msg.assistId) &&
+                msg.assistId !== msg.killerId &&
+                msg.assistId !== msg.victimId
+              ) {
+                clients.get(msg.assistId).assists += 1;
+              }
+              broadcast({ ...msg, type: 'player_killed', reportedBy: client.id }, clientId);
+              broadcastLobbyState();
+            }
+          } else if (msg.type === 'bomb_event') {
+            if (isDedicated && engine) {
+              engine.handleHumanBombEvent({
+                actorId: client.id,
+                action: msg.action || msg.event,
+                siteId: msg.siteId || msg.site || null,
+                pos: msg.pos || null,
+              });
+            } else {
+              broadcast({ ...msg, type: 'bomb_event', actorId: client.id }, clientId);
+            }
+          } else if (msg.type === 'grenade_throw') {
+            broadcast(
+              { ...msg, type: 'grenade_throw', ownerId: client.id, ownerTeam: client.team },
+              clientId
+            );
+          } else if (msg.type === 'hit_bot') {
+            if (isDedicated && engine) {
+              const hitRes = engine.applyHumanHitOnBot({
                 fromId: client.id,
                 fromName: client.name,
                 fromTeam: client.team,
+                botId: msg.botId,
+                weaponId: msg.weaponId,
+                damage: msg.damage,
+                armorDamage: msg.armorDamage || 0,
+                isHeadshot: Boolean(msg.isHeadshot),
+                isWallbang: Boolean(msg.isWallbang),
+                isNoScope: Boolean(msg.isNoScope),
+              });
+              sendJSON(client.socket, {
+                type: 'bot_hit_ack',
+                targetClientId: client.id,
+                botId: msg.botId,
+                ok: hitRes.ok,
+                killed: hitRes.killed,
+                remainingHp: hitRes.hpRemaining,
+                hpRemaining: hitRes.hpRemaining,
+                bot: hitRes.bot,
+              });
+            } else {
+              const hostClient = lobby.hostId ? clients.get(lobby.hostId) : null;
+              if (hostClient) {
+                sendJSON(hostClient.socket, {
+                  ...msg,
+                  type: 'hit_bot',
+                  fromId: client.id,
+                  fromName: client.name,
+                  fromTeam: client.team,
+                });
+              }
+            }
+          } else if (msg.type === 'state') {
+            client.pos = msg.pos || client.pos;
+            client.yaw = msg.yaw || 0;
+            client.pitch = msg.pitch || 0;
+            client.weaponId = msg.weaponId || client.weaponId;
+            client.hp = msg.hp ?? client.hp;
+            client.alive = msg.alive ?? true;
+            client.isCrouching = Boolean(msg.isCrouching);
+            if (isDedicated && engine) {
+              engine.updateHumanState(client.id, {
+                pos: msg.pos,
+                yaw: msg.yaw,
+                pitch: msg.pitch,
+                weaponId: msg.weaponId,
+                hp: msg.hp,
+                alive: msg.alive,
+                isCrouching: client.isCrouching,
+                armor: msg.armor,
+                hasHelmet: msg.hasHelmet,
+                hasDefuseKit: msg.hasDefuseKit,
+              });
+            }
+            broadcast(
+              {
+                type: 'peer_state',
+                id: client.id,
+                name: client.name,
+                team: client.team,
+                pos: client.pos,
+                yaw: client.yaw,
+                pitch: client.pitch,
+                weaponId: client.weaponId,
+                hp: client.hp,
+                alive: client.alive,
+                isCrouching: client.isCrouching,
+              },
+              clientId
+            );
+          } else if (msg.type === 'shoot') {
+            if (msg.weaponId) {
+              client.weaponId = msg.weaponId;
+            }
+            broadcast({ ...msg, type: 'peer_shoot', id: client.id }, clientId);
+          } else if (msg.type === 'hit_peer') {
+            const target = clients.get(msg.targetId);
+            if (target) {
+              sendJSON(target.socket, {
+                type: 'take_damage',
+                fromId: client.id,
+                fromName: client.name,
+                fromTeam: client.team,
+                weaponId: msg.weaponId,
+                damage: msg.damage,
+                armorDamage: msg.armorDamage || 0,
+                isHeadshot: Boolean(msg.isHeadshot),
+              });
+            }
+          } else if (msg.type === 'chat') {
+            const text = String(msg.text || '').slice(0, 140);
+            if (text.trim().startsWith('/')) {
+              handleSlashCommand(client, text);
+            } else {
+              broadcast({
+                type: 'chat',
+                fromId: client.id,
+                fromName: client.name,
+                team: client.team,
+                text,
               });
             }
           }
-        } else if (msg.type === 'state') {
-          client.pos = msg.pos || client.pos;
-          client.yaw = msg.yaw || 0;
-          client.pitch = msg.pitch || 0;
-          client.weaponId = msg.weaponId || client.weaponId;
-          client.hp = msg.hp ?? client.hp;
-          client.alive = msg.alive ?? true;
-          client.isCrouching = Boolean(msg.isCrouching);
-          if (isDedicated && engine) {
-            engine.updateHumanState(client.id, {
-              pos: msg.pos,
-              yaw: msg.yaw,
-              pitch: msg.pitch,
-              weaponId: msg.weaponId,
-              hp: msg.hp,
-              alive: msg.alive,
-              isCrouching: client.isCrouching,
-              armor: msg.armor,
-              hasHelmet: msg.hasHelmet,
-              hasDefuseKit: msg.hasDefuseKit,
-            });
-          }
-          broadcast(
-            {
-              type: 'peer_state',
-              id: client.id,
-              name: client.name,
-              team: client.team,
-              pos: client.pos,
-              yaw: client.yaw,
-              pitch: client.pitch,
-              weaponId: client.weaponId,
-              hp: client.hp,
-              alive: client.alive,
-              isCrouching: client.isCrouching,
-            },
-            clientId
-          );
-        } else if (msg.type === 'shoot') {
-          if (msg.weaponId) {
-            client.weaponId = msg.weaponId;
-          }
-          broadcast({ ...msg, type: 'peer_shoot', id: client.id }, clientId);
-        } else if (msg.type === 'hit_peer') {
-          const target = clients.get(msg.targetId);
-          if (target) {
-            sendJSON(target.socket, {
-              type: 'take_damage',
-              fromId: client.id,
-              fromName: client.name,
-              fromTeam: client.team,
-              weaponId: msg.weaponId,
-              damage: msg.damage,
-              armorDamage: msg.armorDamage || 0,
-              isHeadshot: Boolean(msg.isHeadshot),
-            });
-          }
-        } else if (msg.type === 'chat') {
-          const text = String(msg.text || '').slice(0, 140);
-          if (text.trim().startsWith('/')) {
-            handleSlashCommand(client, text);
-          } else {
-            broadcast({
-              type: 'chat',
-              fromId: client.id,
-              fromName: client.name,
-              team: client.team,
-              text,
-            });
-          }
+        } catch (err) {
+          console.error('[LAN Server] Error processing message:', msg?.type, err?.message || err);
         }
       }
-    });
+    };
+
+    socket.on('data', processChunk);
+    if (head && head.length > 0) {
+      processChunk(head);
+    }
 
     socket.on('end', () => {
       cleanup();
@@ -2184,6 +2331,21 @@ export function createLanServer({
     socket.on('close', cleanup);
     socket.on('error', cleanup);
   });
+
+  // Periodic WebSocket Ping keepalive so Wi-Fi routers & browsers never drop idle sockets
+  const pingFrame = encodeControlFrame(0x09, Buffer.from('hb'));
+  const heartbeatTimer = setInterval(() => {
+    for (const c of clients.values()) {
+      if (c.socket && !c.socket.destroyed) {
+        try {
+          c.socket.write(pingFrame);
+        } catch {
+          // ignore closed socket
+        }
+      }
+    }
+  }, 20000);
+  heartbeatTimer.unref?.();
 
   let discoveryResponder = null;
   let resolveDiscoveryReady = null;
@@ -2215,6 +2377,7 @@ export function createLanServer({
   server.on('close', () => {
     clearCountdown();
     clearVoteExpiryTimer();
+    clearInterval(heartbeatTimer);
     if (engine) {
       engine.stop();
     }

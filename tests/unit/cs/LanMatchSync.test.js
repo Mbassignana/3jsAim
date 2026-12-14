@@ -1512,3 +1512,291 @@ describe('Phase 2: Auto-Join, WAN Token, Dedicated Client Mode, In-Game Chat & V
     }
   });
 });
+
+describe('Hosted LAN Resilience: Host Migration, Fill Teams Backfill & Empty-Team Guard', () => {
+  it('promotes Guest to Host mid-match by adopting live remoteBots into simulated BotAgents and backfilling on next round', () => {
+    const scene = new THREE.Scene();
+    const mapBuilder = createFlatMapBuilder();
+    const match = new MatchManager();
+    const economy = new EconomySystem();
+    const bomb = new BombSystem(scene, null);
+    const bots = new BotManager(scene);
+    const lan = new LanClient(scene);
+    lan.connected = true;
+    lan.localId = 'p_2';
+    lan.isHost = false;
+    lan.isDedicated = false;
+    lan.sendMatchSync = vi.fn();
+    lan.sendBotsSync = vi.fn();
+    lan.sendRoundStart = vi.fn();
+    lan.sendRoundEnd = vi.fn();
+
+    // Guest starts with 0 local bots and 4 host-synced remoteBots (2 CT + 2 T) in 3v3 Fill Teams
+    lan._handleMessage({
+      type: 'bots_sync',
+      bots: [
+        {
+          id: 'bot_ct_0',
+          name: 'Bot_Viper',
+          team: TEAM.CT,
+          pos: { x: -8, y: 0, z: -18 },
+          yaw: 0.2,
+          hp: 85,
+          alive: true,
+          weaponId: 'm4a4',
+          kills: 2,
+          money: 3200,
+        },
+        {
+          id: 'bot_ct_1',
+          name: 'Bot_Hawk',
+          team: TEAM.CT,
+          pos: { x: -6, y: 0, z: -18 },
+          yaw: 0.1,
+          hp: 0,
+          alive: false,
+          weaponId: 'usps',
+        },
+        {
+          id: 'bot_t_0',
+          name: 'Bot_Reaper',
+          team: TEAM.T,
+          pos: { x: 8, y: 0, z: 18 },
+          yaw: 3.1,
+          hp: 100,
+          alive: true,
+          hasBomb: true,
+          weaponId: 'ak47',
+        },
+        {
+          id: 'bot_t_1',
+          name: 'Bot_Ghost',
+          team: TEAM.T,
+          pos: { x: 6, y: 0, z: 18 },
+          yaw: 3.1,
+          hp: 100,
+          alive: true,
+          weaponId: 'galil',
+        },
+      ],
+    });
+    expect(lan.remoteBots.size).toBe(4);
+    expect(bots.bots.length).toBe(0);
+
+    match.startMatch({ mode: GAME_MODE.COMPETITIVE, mrFormat: 3, freezeDuration: 3 });
+    match.phase = ROUND_PHASE.LIVE;
+
+    const mockGame = {
+      scene,
+      state: 'playing',
+      isLanMatch: true,
+      isSpectator: false,
+      localSpawnSlot: 0,
+      selectedMode: GAME_MODE.COMPETITIVE,
+      selectedDifficulty: 'regular',
+      lanSettings: {
+        mode: GAME_MODE.COMPETITIVE,
+        botMode: 'fill_teams',
+        teamSize: 3,
+        startMoney: 800,
+      },
+      lanPlayerStats: new Map(),
+      _waitingForOpponentShown: false,
+      _pendingAutoReloadWeaponId: null,
+      fastForward: false,
+      mapBuilder,
+      match,
+      economy,
+      bomb,
+      bots,
+      lan,
+      audio: createSilentAudio(),
+      effects: { clearRoundEffects: vi.fn() },
+      grenades: { clear: vi.fn() },
+      droppedWeapons: { clear: vi.fn() },
+      weapons: { setTrigger: vi.fn(), resetForTeam: vi.fn(), prepareNewRound: vi.fn(), slots: {} },
+      playerCtrl: { position: new THREE.Vector3(), yaw: 0, frozen: false, spawnAt: vi.fn() },
+      hud: {
+        showBanner: vi.fn(),
+        setMatchEndLanMode: vi.fn(),
+        addGameChatMessage: vi.fn(),
+      },
+      player: {
+        id: 'player',
+        name: 'Dad',
+        team: TEAM.T,
+        alive: true,
+        hp: 100,
+        armor: 0,
+        hasHelmet: false,
+        hasDefuseKit: false,
+        money: 800,
+        kills: 0,
+        deaths: 0,
+        assists: 0,
+        damageDealt: 0,
+        headshots: 0,
+        mvps: 0,
+      },
+      _clearMovementKeys: vi.fn(),
+      _startNewRound: CSGame.prototype._startNewRound,
+      _checkCompetitiveRoundEnd: CSGame.prototype._checkCompetitiveRoundEnd,
+      _concludeCompetitiveRound: CSGame.prototype._concludeCompetitiveRound,
+      _getScoreboardEntities: CSGame.prototype._getScoreboardEntities,
+    };
+
+    // Original Host (p_1, CT) disconnects -> server promotes p_2 (Dad) to Host!
+    const onHostChanged = vi.fn((nowIsHost, prevIsHost) => {
+      if (nowIsHost && !prevIsHost) {
+        CSGame.prototype._handleLanHostMigration.call(mockGame);
+      }
+    });
+    lan.onHostChanged = onHostChanged;
+    lan._handleMessage({
+      type: 'lobby_state',
+      lobby: {
+        hostId: 'p_2',
+        isDedicated: false,
+        phase: 'playing',
+        settings: mockGame.lanSettings,
+        players: [{ id: 'p_2', name: 'Dad', team: TEAM.T }],
+      },
+    });
+
+    expect(onHostChanged).toHaveBeenCalledWith(true, false, expect.any(Object));
+    // Remote puppets cleared & promoted into live simulated BotAgents preserving exact combat state & C4!
+    expect(lan.remoteBots.size).toBe(0);
+    expect(bots.bots.length).toBe(4);
+    expect(bots.getBotById('bot_ct_0').hp).toBe(85);
+    expect(bots.getBotById('bot_ct_0').kills).toBe(2);
+    expect(bots.getBotById('bot_ct_1').alive).toBe(false);
+    expect(bomb.carrierId).toBe('bot_t_0');
+    expect(lan.sendMatchSync).toHaveBeenCalled();
+    expect(lan.sendBotsSync).toHaveBeenCalled();
+
+    // Round MUST NOT end instantaneously since CT still has a living adopted bot!
+    mockGame._checkCompetitiveRoundEnd();
+    expect(match.phase).toBe(ROUND_PHASE.LIVE);
+
+    // Next round starts -> Fill Teams (3v3) automatically backfills the departed CT host's slot (3 CT bots + 2 T bots + Dad = 3v3!)
+    match.roundNumber = 2;
+    match.phase = ROUND_PHASE.FREEZE;
+    mockGame._startNewRound(false);
+    expect(bots.bots.filter((b) => b.team === TEAM.CT).length).toBe(3);
+    expect(bots.bots.filter((b) => b.team === TEAM.T).length).toBe(2);
+    expect(bots.bots.every((b) => b.alive)).toBe(true);
+
+    bots.clear();
+    lan.disconnect();
+  });
+
+  it('pauses instant-victory elimination loops in Strict PvP when the opposing team empties after disconnect', () => {
+    const scene = new THREE.Scene();
+    const match = new MatchManager();
+    match.startMatch({ mode: GAME_MODE.COMPETITIVE, mrFormat: 3 });
+    match.phase = ROUND_PHASE.LIVE;
+
+    const lan = new LanClient(scene);
+    lan.connected = true;
+    lan.localId = 'p_1';
+    lan.isHost = true;
+    lan.isDedicated = false;
+    lan.sendRoundEnd = vi.fn();
+
+    const onPeerLeave = vi.fn();
+    lan.onPeerLeave = onPeerLeave;
+    lan._handleMessage({
+      type: 'peer_join',
+      peer: { id: 'p_2', name: 'Son', team: TEAM.T },
+    });
+    expect(lan.peers.size).toBe(1);
+
+    const mockGame = {
+      isLanMatch: true,
+      isSpectator: false,
+      _waitingForOpponentShown: false,
+      match,
+      bomb: { state: BOMB_STATE.CARRIED },
+      bots: { bots: [] },
+      lan,
+      player: { id: 'player', name: 'Dad', team: TEAM.CT, alive: true },
+      hud: { showBanner: vi.fn() },
+      _concludeCompetitiveRound: vi.fn(),
+    };
+
+    // Son disconnects -> peer_leave fires callback & empties T team
+    lan._handleMessage({ type: 'peer_leave', id: 'p_2' });
+    expect(onPeerLeave).toHaveBeenCalledWith({ id: 'p_2', name: 'Son', team: TEAM.T });
+    expect(lan.peers.size).toBe(0);
+
+    // _checkCompetitiveRoundEnd MUST NOT award instant CT victory while T has 0 total combatants!
+    CSGame.prototype._checkCompetitiveRoundEnd.call(mockGame);
+    expect(mockGame._concludeCompetitiveRound).not.toHaveBeenCalled();
+    expect(match.phase).toBe(ROUND_PHASE.LIVE);
+    expect(mockGame.hud.showBanner).toHaveBeenCalledWith(
+      'WAITING FOR OPPONENT',
+      expect.stringContaining('Return to Lobby'),
+      5.0,
+      '#f0b23a'
+    );
+
+    // Second tick does not spam the banner repeatedly
+    CSGame.prototype._checkCompetitiveRoundEnd.call(mockGame);
+    expect(mockGame.hud.showBanner).toHaveBeenCalledTimes(1);
+
+    // Once an opponent joins and later dies (tTotal = 1, tAlive = 0), elimination concludes normally!
+    lan._handleMessage({
+      type: 'peer_join',
+      peer: { id: 'p_3', name: 'SonRejoined', team: TEAM.T },
+    });
+    lan.peers.get('p_3').alive = false;
+    CSGame.prototype._checkCompetitiveRoundEnd.call(mockGame);
+    expect(mockGame._concludeCompetitiveRound).toHaveBeenCalledWith(TEAM.CT, 'elimination');
+
+    lan.disconnect();
+  });
+
+  it('LanClient isolates unexpected handler exceptions and passes close code metadata on unexpected disconnects', () => {
+    const originalWs = window.WebSocket;
+    let fakeWs = null;
+    class FakeWebSocket {
+      constructor() {
+        this.readyState = 1;
+        this.send = vi.fn();
+        this.close = vi.fn();
+        fakeWs = this;
+      }
+    }
+    window.WebSocket = FakeWebSocket;
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    try {
+      const scene = new THREE.Scene();
+      const lan = new LanClient(scene);
+      const statusCalls = [];
+      lan.onStatusChange = (status, msg, meta) => statusCalls.push({ status, msg, meta });
+      lan.onGameChat = () => {
+        throw new Error('simulated consumer error');
+      };
+
+      lan.connect('ws://127.0.0.1:8085', 'Player1');
+      fakeWs.onopen();
+
+      // Consumer exception inside onmessage must NOT crash the socket loop
+      expect(() =>
+        fakeWs.onmessage({ data: JSON.stringify({ type: 'game_chat', text: 'hi' }) })
+      ).not.toThrow();
+      expect(errSpy).toHaveBeenCalled();
+
+      // Unexpected close code 1006 surfaces diagnostic status & unexpected: true
+      fakeWs.onclose({ code: 1006, reason: 'Abnormal Closure' });
+      const last = statusCalls[statusCalls.length - 1];
+      expect(last.status).toBe('disconnected');
+      expect(last.msg).toContain('1006');
+      expect(last.meta).toEqual({ code: 1006, reason: 'Abnormal Closure', unexpected: true });
+    } finally {
+      errSpy.mockRestore();
+      window.WebSocket = originalWs;
+    }
+  });
+});

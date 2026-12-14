@@ -527,6 +527,10 @@ export class LanClient {
     this.onGameChat = null;
     this.onVoteUpdate = null;
     this.onVoteResult = null;
+    this.onPeerJoin = null;
+    this.onPeerLeave = null;
+    this.onHostChanged = null;
+    this._manualDisconnect = false;
   }
 
   setLocalTeam(team) {
@@ -545,6 +549,7 @@ export class LanClient {
 
   connect(url, playerName, team = null, token = null) {
     this.disconnect();
+    this._manualDisconnect = false;
     let targetUrl = typeof url === 'string' ? url.trim() : '';
     const cleanToken = typeof token === 'string' ? token.trim() : '';
     if (targetUrl && cleanToken) {
@@ -604,12 +609,19 @@ export class LanClient {
       } catch {
         return;
       }
-      this._handleMessage(msg);
+      try {
+        this._handleMessage(msg);
+      } catch (err) {
+        console.error('[LAN] Error handling server message:', msg?.type, err);
+      }
     };
 
-    this.ws.onclose = () => {
+    this.ws.onclose = (evt) => {
       const hadLobby = Boolean(this.lobbyState);
       const hadVote = Boolean(this.activeVote);
+      const unexpected = !this._manualDisconnect;
+      const code = Number(evt?.code) || 0;
+      const reason = typeof evt?.reason === 'string' ? evt.reason.trim() : '';
       this.connected = false;
       this.lobbyState = null;
       this.isHost = false;
@@ -621,7 +633,11 @@ export class LanClient {
       this._clearPeers();
       this.clearRemoteBots();
       if (this.onStatusChange) {
-        this.onStatusChange('disconnected', 'Offline');
+        const statusMsg =
+          unexpected && code && code !== 1000 && code !== 1005
+            ? `Disconnected (code ${code}${reason ? `: ${reason}` : ''})`
+            : 'Offline';
+        this.onStatusChange('disconnected', statusMsg, { code, reason, unexpected });
       }
       if (hadVote && this.onVoteUpdate) {
         this.onVoteUpdate(null, null);
@@ -639,6 +655,7 @@ export class LanClient {
   }
 
   disconnect() {
+    this._manualDisconnect = true;
     if (this.ws) {
       try {
         this.ws.onclose = null;
@@ -1042,6 +1059,7 @@ export class LanClient {
       }
     } else if (msg.type === 'lobby_state') {
       const lobby = msg.lobby && typeof msg.lobby === 'object' ? msg.lobby : msg;
+      const prevIsHost = this.isHost;
       this.lobbyState = lobby;
       this.isDedicated = Boolean(lobby.isDedicated);
       if (this.isDedicated) {
@@ -1053,6 +1071,9 @@ export class LanClient {
         this.wanInviteUrl = lobby.wanInviteUrl || null;
       }
       this._syncPlayersFromLobby(lobby);
+      if (!this.isDedicated && prevIsHost !== this.isHost) {
+        this.onHostChanged?.(this.isHost, prevIsHost, this.lobbyState);
+      }
       this.onLobbyState?.(this.lobbyState);
     } else if (msg.type === 'map_rotate') {
       if (this.lobbyState) {
@@ -1172,13 +1193,21 @@ export class LanClient {
     } else if (msg.type === 'bot_hit_ack') {
       this.onBotHitAck?.(msg);
     } else if (msg.type === 'peer_join') {
-      this._ensurePeer(msg.peer.id, msg.peer.name, msg.peer.team, msg.peer.weaponId);
+      if (msg.peer && msg.peer.id) {
+        const peer = this._ensurePeer(msg.peer.id, msg.peer.name, msg.peer.team, msg.peer.weaponId);
+        this.onPeerJoin?.(peer);
+      }
     } else if (msg.type === 'peer_info') {
-      this._ensurePeer(msg.id, msg.name, msg.team, msg.weaponId);
+      if (msg.id) {
+        this._ensurePeer(msg.id, msg.name, msg.team, msg.weaponId);
+      }
     } else if (msg.type === 'peer_state') {
+      if (!msg.id) {
+        return;
+      }
       const peer = this._ensurePeer(msg.id, msg.name, msg.team, msg.weaponId);
       if (msg.pos) {
-        peer.targetPos.set(msg.pos.x, msg.pos.y, msg.pos.z);
+        peer.targetPos.set(msg.pos.x || 0, msg.pos.y || 0, msg.pos.z || 0);
         if (!peer._hasInitialPos) {
           peer.pos.copy(peer.targetPos);
           peer.model.group.position.copy(peer.pos);
@@ -1200,6 +1229,11 @@ export class LanClient {
       peer.model.setDead(!peer.alive);
     } else if (msg.type === 'peer_leave') {
       const peer = this.peers.get(msg.id);
+      const departedInfo = {
+        id: msg.id,
+        name: peer?.name || msg.id,
+        team: peer?.team || null,
+      };
       if (peer) {
         if (this.scene) {
           this.scene.remove(peer.model.group);
@@ -1207,6 +1241,7 @@ export class LanClient {
         peer.model.dispose();
         this.peers.delete(msg.id);
       }
+      this.onPeerLeave?.(departedInfo);
     } else if (msg.type === 'peer_shoot') {
       const peer = this.peers.get(msg.id);
       if (peer) {

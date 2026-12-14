@@ -452,6 +452,152 @@ export class BotManager {
     }
   }
 
+  /**
+   * Dynamically adjust active CT / T bot counts in-place (preserving surviving bots' economy & stats)
+   * when human players disconnect or drop in during hosted LAN matches (Fill Teams / Custom Bots).
+   * @returns {{ added: BotAgent[], removed: BotAgent[] }}
+   */
+  reconcileRoster({ playerTeam, difficultyId = 'regular', ctCount = 0, tCount = 0 } = {}) {
+    const targetByTeam = {
+      [TEAM.CT]: Math.max(0, Math.floor(Number(ctCount) || 0)),
+      [TEAM.T]: Math.max(0, Math.floor(Number(tCount) || 0)),
+    };
+    const added = [];
+    const removed = [];
+    const usedIds = new Set(this.bots.map((b) => b.id));
+
+    for (const team of [TEAM.CT, TEAM.T]) {
+      const target = targetByTeam[team];
+      const prefix = team === TEAM.CT ? 'bot_ct_' : 'bot_t_';
+      const namePool = team === TEAM.CT ? BOT_NAMES.CT : BOT_NAMES.T;
+      const teamBots = this.bots.filter((b) => b.team === team);
+
+      // Trim surplus bots (prefer dead bots first, then lowest score)
+      while (teamBots.length > target) {
+        teamBots.sort((a, b) => {
+          if (a.alive !== b.alive) {
+            return a.alive ? 1 : -1;
+          }
+          return a.kills - a.deaths - (b.kills - b.deaths);
+        });
+        const victim = teamBots.shift();
+        const idx = this.bots.indexOf(victim);
+        if (idx !== -1) {
+          this.bots.splice(idx, 1);
+        }
+        if (this.scene && victim.model?.group) {
+          this.scene.remove(victim.model.group);
+        }
+        victim.model?.dispose?.();
+        usedIds.delete(victim.id);
+        removed.push(victim);
+      }
+
+      // Add replacement bots cleanly with unique IDs
+      let seq = 0;
+      while (teamBots.length < target) {
+        while (usedIds.has(`${prefix}${seq}`)) {
+          seq++;
+        }
+        const id = `${prefix}${seq}`;
+        usedIds.add(id);
+        const bot = new BotAgent({
+          id,
+          name: `Bot_${namePool[seq % namePool.length]}`,
+          team,
+          difficultyId,
+          scene: this.scene,
+        });
+        bot.model?.setIsAlly?.(bot.team === playerTeam);
+        bot._onAlertSquad = (pos, attackerId) => this.alertSquadmates(bot, pos, attackerId, 16);
+        this.bots.push(bot);
+        teamBots.push(bot);
+        added.push(bot);
+        seq++;
+      }
+    }
+
+    return { added, removed };
+  }
+
+  /**
+   * Promote host-synced remote bot puppets into live simulated BotAgents during mid-match
+   * LAN Host Migration so AI simulation continues seamlessly with zero frozen puppets or instant round ends.
+   * @param {Iterable<Object>} remoteBots
+   * @returns {string|null} adopted C4 carrier bot id if any bot carried the bomb
+   */
+  adoptRemoteBots(remoteBots, { playerTeam, difficultyId = 'regular' } = {}) {
+    this.clear();
+    let carrierBotId = null;
+    let ctRoleIdx = 0;
+    let tRoleIdx = 0;
+
+    for (const rb of remoteBots || []) {
+      if (!rb || !rb.id) {
+        continue;
+      }
+      const team = rb.team === TEAM.CT ? TEAM.CT : TEAM.T;
+      const bot = new BotAgent({
+        id: rb.id,
+        name: rb.name || rb.id,
+        team,
+        difficultyId,
+        scene: this.scene,
+      });
+
+      const pos = rb.pos || rb.position || { x: 0, y: 0, z: 0 };
+      bot.position.set(pos.x || 0, pos.y || 0, pos.z || 0);
+      bot.spawnPos.copy(bot.position);
+      bot.lastPos.copy(bot.position);
+      bot.progressCheckPos.copy(bot.position);
+      bot.yaw = Number.isFinite(Number(rb.yaw)) ? Number(rb.yaw) : 0;
+      bot.targetYaw = bot.yaw;
+      bot.hp = Number.isFinite(Number(rb.hp)) ? Math.max(0, Number(rb.hp)) : 100;
+      bot.alive = Boolean(rb.alive) && bot.hp > 0;
+      bot.isCrouching = Boolean(rb.isCrouching);
+      bot.kills = Number(rb.kills) || 0;
+      bot.deaths = Number(rb.deaths) || 0;
+      bot.assists = Number(rb.assists) || 0;
+      bot.damageDealt = Number(rb.damageDealt) || 0;
+      bot.headshots = Number(rb.headshots) || 0;
+      bot.mvps = Number(rb.mvps) || 0;
+      bot.money = Number.isFinite(Number(rb.money)) ? Number(rb.money) : ECONOMY.START_MONEY;
+
+      const resolvedWeapon =
+        rb.weaponId && WEAPONS[rb.weaponId] ? rb.weaponId : team === TEAM.CT ? 'usps' : 'glock';
+      bot.weaponId = resolvedWeapon;
+      bot.ammo = WEAPONS[resolvedWeapon]?.clipSize || 12;
+
+      if (team === TEAM.CT) {
+        const role = CT_DEFEND_ROLES[ctRoleIdx % CT_DEFEND_ROLES.length];
+        bot.defendRole = role;
+        bot.targetSite = role === 'MID' ? (ctRoleIdx % 2 === 0 ? 'A' : 'B') : role;
+        bot.spotSeed = ctRoleIdx++;
+      } else {
+        bot.targetSite = this.roundTacticSite || 'A';
+        bot.escortCarrier = tRoleIdx < 3;
+        bot.spotSeed = tRoleIdx++;
+      }
+
+      if (rb.hasBomb && bot.alive && team === TEAM.T) {
+        carrierBotId = bot.id;
+      }
+
+      bot.model?.group?.position?.copy(bot.position);
+      if (bot.model?.group?.rotation) {
+        bot.model.group.rotation.y = bot.yaw;
+      }
+      bot.model?.setWeapon?.(bot.weaponId);
+      bot.model?.setIsAlly?.(bot.team === playerTeam);
+      bot.model?.setHasBomb?.(carrierBotId === bot.id);
+      bot.model?.setDead?.(!bot.alive);
+      bot._onAlertSquad = (p, attackerId) => this.alertSquadmates(bot, p, attackerId, 16);
+      this.bots.push(bot);
+    }
+
+    return carrierBotId;
+  }
+
   setDifficulty(difficultyId) {
     for (const bot of this.bots) {
       bot.setDifficulty(difficultyId);

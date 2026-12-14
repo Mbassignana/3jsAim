@@ -118,7 +118,11 @@ export class CSGame {
       360
     );
     this.renderer = this._initRenderer();
-    if (!hasSavedSettings && this._isSoftwareWebGLRenderer(this.renderer)) {
+    this._isSoftwareWebGL = this._isSoftwareWebGLRenderer(this.renderer);
+    if (this._isSoftwareWebGL && this.renderer?.setPixelRatio) {
+      this.renderer.setPixelRatio(1);
+    }
+    if (!hasSavedSettings && this._isSoftwareWebGL) {
       this.settings.graphicsQuality = 'performance';
       this.settings.shadows = false;
       if (this.renderer?.shadowMap) {
@@ -217,6 +221,7 @@ export class CSGame {
     this._lastDedicatedMapRotate = null;
     this._pendingMatchEndTimer = null;
     this._processedKillIds = new Set();
+    this._waitingForOpponentShown = false;
 
     // HUD & Menu Controller
     this.hud = new HUDManager({
@@ -266,8 +271,7 @@ export class CSGame {
         const token = tokenArg || this.hud.getLanTokenInput?.() || this._activeInviteToken || null;
         this.hud.hideLanInvitePrompt?.();
         this._fetchLobbyMeta(url);
-        this.lan?.setLocalTeam?.(this.selectedTeam);
-        this.lan?.connect?.(url, cleanName, this.selectedTeam, token);
+        this.lan?.connect?.(url, cleanName, null, token);
       },
       onLanDisconnect: () => this._leaveLanLobby(),
       onOpenLanTab: () => {
@@ -493,17 +497,26 @@ export class CSGame {
   }
 
   _bindLanEvents() {
-    this.lan.onStatusChange = (status, msg) => {
+    this.lan.onStatusChange = (status, msg, meta = null) => {
       this.hud.setLanStatus?.(msg, status === 'connected');
       if (status === 'connected') {
         this.hud.addRadioMessage?.('LAN', msg);
       } else if (status === 'disconnected') {
         this.hud.hideLobbyCountdown?.();
-        if (this.isLanMatch && this.state !== 'menu') {
+        const wasInMatch = Boolean(this.isLanMatch && this.state !== 'menu');
+        if (wasInMatch) {
           this.isLanMatch = false;
           this.lanSettings = null;
           this.isSpectator = false;
+          this._waitingForOpponentShown = false;
           this.quitToMenu();
+          this.hud.switchMenuTab?.('lan');
+          if (meta?.unexpected) {
+            this.hud.setLobbyNotice?.(
+              `Connection to LAN server lost (${msg || 'disconnected'}). Click Search LAN or Connect to rejoin.`,
+              true
+            );
+          }
         }
         this.hud.renderLanLobby?.(null);
       } else if (status === 'error') {
@@ -854,6 +867,60 @@ export class CSGame {
 
     this.lan.onChat = (msg) => {
       this.hud.addRadioMessage(msg.fromName, msg.text);
+    };
+
+    this.lan.onPeerJoin = (peer) => {
+      if (!peer?.id) {
+        return;
+      }
+      this._waitingForOpponentShown = false;
+      if (this.isLanMatch && this.state === 'playing') {
+        this.hud.addGameChatMessage?.({
+          fromName: 'SERVER',
+          text: `${peer.name || peer.id} joined the match.`,
+          isSystem: true,
+        });
+      }
+    };
+
+    this.lan.onPeerLeave = (departed) => {
+      if (!departed?.id) {
+        return;
+      }
+      this.lanPlayerStats?.delete?.(departed.id);
+      if (this.isLanMatch && this.state === 'playing') {
+        this.hud.addGameChatMessage?.({
+          fromName: 'SERVER',
+          text: `${departed.name || departed.id} disconnected.`,
+          isSystem: true,
+        });
+        if (this.lan?.isHost && !this.lan?.isDedicated) {
+          const botMode = this.lanSettings?.botMode || 'pvp_only';
+          if (
+            botMode === 'fill_teams' &&
+            (this.match.phase === ROUND_PHASE.FREEZE || this.selectedMode !== GAME_MODE.COMPETITIVE)
+          ) {
+            CSGame.prototype._reconcileLanBotsNow.call(this, { spawnAddedAlive: true });
+          } else if (
+            this.selectedMode === GAME_MODE.COMPETITIVE &&
+            (this.match.phase === ROUND_PHASE.LIVE || this.match.phase === ROUND_PHASE.BOMB_PLANTED)
+          ) {
+            this._checkCompetitiveRoundEnd();
+          }
+        }
+      }
+    };
+
+    this.lan.onHostChanged = (nowIsHost, prevIsHost) => {
+      if (
+        nowIsHost &&
+        !prevIsHost &&
+        this.isLanMatch &&
+        !this.lan?.isDedicated &&
+        (this.state === 'playing' || this.state === 'paused')
+      ) {
+        CSGame.prototype._handleLanHostMigration.call(this);
+      }
     };
   }
 
@@ -1414,6 +1481,144 @@ export class CSGame {
     };
   }
 
+  _getActiveLanHumans(explicitPlayersList = null) {
+    if (Array.isArray(explicitPlayersList) && explicitPlayersList.length > 0) {
+      return explicitPlayersList;
+    }
+    const active = [];
+    const seen = new Set();
+    const localId = this.lan?.localId || 'player';
+    if (!this.isSpectator && (this.player?.team === TEAM.CT || this.player?.team === TEAM.T)) {
+      active.push({
+        id: localId,
+        name: this.player.name,
+        team: this.player.team,
+        spawnSlot: this.localSpawnSlot || 0,
+      });
+      seen.add(localId);
+    }
+    if (this.lan?.peers && typeof this.lan.peers.values === 'function') {
+      for (const peer of this.lan.peers.values()) {
+        if (!peer?.id || seen.has(peer.id)) {
+          continue;
+        }
+        if (peer.team === TEAM.CT || peer.team === TEAM.T) {
+          active.push({
+            id: peer.id,
+            name: peer.name || peer.id,
+            team: peer.team,
+          });
+          seen.add(peer.id);
+        }
+      }
+    }
+    return active;
+  }
+
+  _reconcileLanBotsNow({ playersList = null, spawnAddedAlive = false } = {}) {
+    if (!this.isLanMatch || !this.lan?.isHost || this.lan?.isDedicated) {
+      return { added: [], removed: [] };
+    }
+    if (typeof this.bots?.reconcileRoster !== 'function') {
+      return { added: [], removed: [] };
+    }
+    const settings = this.lanSettings || this.lan?.lobbyState?.settings || {};
+    const activeHumans = CSGame.prototype._getActiveLanHumans.call(this, playersList);
+    const { ctCount, tCount } = CSGame.prototype._getLanBotCounts.call(
+      this,
+      settings,
+      activeHumans
+    );
+    const res = this.bots.reconcileRoster({
+      playerTeam: this.player?.team,
+      difficultyId: this.selectedDifficulty,
+      ctCount,
+      tCount,
+    });
+    if (spawnAddedAlive && res.added.length > 0 && this.mapBuilder?.currentMap) {
+      const mapData = this.mapBuilder.currentMap;
+      const isDM =
+        this.selectedMode === GAME_MODE.DEATHMATCH || this.selectedMode === GAME_MODE.ARMS_RACE;
+      let ctOffset = Math.max(
+        1,
+        activeHumans.filter((p) => p.team === TEAM.CT).length +
+          this.bots.bots.filter((b) => b.team === TEAM.CT).length -
+          res.added.filter((b) => b.team === TEAM.CT).length
+      );
+      let tOffset = Math.max(
+        1,
+        activeHumans.filter((p) => p.team === TEAM.T).length +
+          this.bots.bots.filter((b) => b.team === TEAM.T).length -
+          res.added.filter((b) => b.team === TEAM.T).length
+      );
+      for (const bot of res.added) {
+        const spawns = mapData.spawns[bot.team] || mapData.spawns.CT;
+        const idx = bot.team === TEAM.CT ? ctOffset++ : tOffset++;
+        bot.spawnAt(spawns[idx % spawns.length], false);
+        bot.buyEquipment(this.match?.roundNumber || 1, isDM);
+      }
+      this.bots.syncAllyIndicators?.(this.player?.team);
+      if (this.lan?.connected) {
+        this.lan.sendBotsSync?.(CSGame.prototype._buildLanBotSnapshot.call(this));
+      }
+    }
+    return res;
+  }
+
+  _handleLanHostMigration() {
+    if (!this.isLanMatch || !this.lan?.isHost || this.lan?.isDedicated) {
+      return;
+    }
+    this._waitingForOpponentShown = false;
+    const settings = this.lanSettings || this.lan?.lobbyState?.settings || {};
+    const botMode = settings.botMode || 'pvp_only';
+
+    // Snapshot & adopt live remote bot puppets into real simulated BotAgents before clearing puppets!
+    const remoteSnapshots = this.lan?.remoteBots ? Array.from(this.lan.remoteBots.values()) : [];
+    this.lan?.clearRemoteBots?.();
+
+    if (botMode !== 'pvp_only') {
+      if (
+        remoteSnapshots.length > 0 &&
+        this.bots?.bots?.length === 0 &&
+        typeof this.bots?.adoptRemoteBots === 'function'
+      ) {
+        const adoptedCarrierId = this.bots.adoptRemoteBots(remoteSnapshots, {
+          playerTeam: this.player?.team,
+          difficultyId: this.selectedDifficulty,
+        });
+        if (
+          adoptedCarrierId &&
+          this.bomb &&
+          this.bomb.state !== BOMB_STATE.PLANTED &&
+          this.bomb.state !== BOMB_STATE.DEFUSED &&
+          this.bomb.state !== BOMB_STATE.EXPLODED
+        ) {
+          this.bomb.state = BOMB_STATE.CARRIED;
+          this.bomb.carrierId = adoptedCarrierId;
+        }
+      }
+      const shouldSpawnImmediate =
+        this.match?.phase === ROUND_PHASE.FREEZE ||
+        this.selectedMode !== GAME_MODE.COMPETITIVE ||
+        (this.bots?.bots?.length || 0) === 0;
+      if (shouldSpawnImmediate) {
+        CSGame.prototype._reconcileLanBotsNow.call(this, { spawnAddedAlive: true });
+      }
+    }
+
+    this.hud?.setMatchEndLanMode?.({ isLan: true, isHost: true });
+    this.hud?.addGameChatMessage?.({
+      fromName: 'SERVER',
+      text: 'Previous host left — you are now hosting the match.',
+      isSystem: true,
+    });
+    if (this.lan?.connected) {
+      this.lan.sendMatchSync?.(CSGame.prototype._buildLanMatchSyncSnapshot.call(this));
+      this.lan.sendBotsSync?.(CSGame.prototype._buildLanBotSnapshot.call(this));
+    }
+  }
+
   _buildLanBotSnapshot() {
     return this.bots.bots.map((b) => ({
       id: b.id,
@@ -1519,7 +1724,7 @@ export class CSGame {
   }
 
   _prewarmShaders() {
-    if (!this.renderer) {
+    if (!this.renderer || this._isSoftwareWebGL) {
       return;
     }
     const prevTarget =
@@ -1563,7 +1768,9 @@ export class CSGame {
     const mapData = MAPS[mapId] || MAPS.de_dustline;
     this.mapBuilder.build(mapData, this.settings.shadows);
     this.mapBuilder.setVolumetricsActive?.(Boolean(this.postProcess?.isVolumetricsActive?.()));
-    const envMap = this.mapBuilder.captureEnvironment?.(this.renderer) || null;
+    const envMap = this._isSoftwareWebGL
+      ? null
+      : this.mapBuilder.captureEnvironment?.(this.renderer) || null;
     if (envMap) {
       this.viewmodel.setMapEnvironment?.(envMap);
     }
@@ -1612,7 +1819,9 @@ export class CSGame {
     this.effects.clearRoundEffects();
     this.grenades.clear();
     this.droppedWeapons.clear();
-    this._loadMap(this.selectedMapId, { skipPrewarm: true });
+    if (this.mapBuilder.currentMap?.id !== this.selectedMapId) {
+      this._loadMap(this.selectedMapId, { skipPrewarm: true });
+    }
     this.economy.resetMatch();
     this._pendingAutoReloadWeaponId = null;
 
@@ -1748,7 +1957,9 @@ export class CSGame {
     this.effects.clearRoundEffects();
     this.grenades.clear();
     this.droppedWeapons.clear();
-    this._loadMap(this.selectedMapId, { skipPrewarm: true });
+    if (this.mapBuilder.currentMap?.id !== this.selectedMapId) {
+      this._loadMap(this.selectedMapId, { skipPrewarm: true });
+    }
     this.economy.resetMatch();
     this._pendingAutoReloadWeaponId = null;
 
@@ -1849,7 +2060,19 @@ export class CSGame {
     const startMoney = this.isLanMatch
       ? Number(this.lanSettings?.startMoney) || ECONOMY.START_MONEY
       : ECONOMY.START_MONEY;
-    const playersList = lanOpts.playersList || this.lan?.lobbyState?.players || [];
+    const playersList = this.isLanMatch
+      ? CSGame.prototype._getActiveLanHumans.call(this, lanOpts.playersList || null)
+      : lanOpts.playersList || this.lan?.lobbyState?.players || [];
+
+    // Reconcile Host bots before C4 assignment & round spawn so Fill Teams automatically
+    // backfills departed players or trims surplus bots on every new round!
+    if (this.isLanMatch && this.lan?.isHost && !this.lan?.isDedicated && !lanOpts.fromRemote) {
+      this._waitingForOpponentShown = false;
+      CSGame.prototype._reconcileLanBotsNow.call(this, {
+        playersList: lanOpts.playersList || null,
+        spawnAddedAlive: false,
+      });
+    }
 
     // Assign C4 to a Striker (T) in Competitive mode
     let c4CarrierId = null;
@@ -1997,8 +2220,8 @@ export class CSGame {
         c4CarrierId: netC4CarrierId,
         players: roundPlayers,
       });
-      if (this.bots.bots.length > 0) {
-        this.lan.sendBotsSync(CSGame.prototype._buildLanBotSnapshot.call(this));
+      if (this.bots.bots.length > 0 || (this.lanSettings?.botMode || 'pvp_only') !== 'pvp_only') {
+        this.lan.sendBotsSync?.(CSGame.prototype._buildLanBotSnapshot.call(this));
       }
     }
 
@@ -3402,26 +3625,54 @@ export class CSGame {
     }
     let ctAlive = this.player.team === TEAM.CT && this.player.alive ? 1 : 0;
     let tAlive = this.player.team === TEAM.T && this.player.alive ? 1 : 0;
+    let ctTotal = this.player.team === TEAM.CT && !this.isSpectator ? 1 : 0;
+    let tTotal = this.player.team === TEAM.T && !this.isSpectator ? 1 : 0;
+
     for (const b of this.bots.bots) {
-      if (b.alive) {
-        if (b.team === TEAM.CT) {
+      if (b.team === TEAM.CT) {
+        ctTotal++;
+        if (b.alive) {
           ctAlive++;
-        } else if (b.team === TEAM.T) {
+        }
+      } else if (b.team === TEAM.T) {
+        tTotal++;
+        if (b.alive) {
           tAlive++;
         }
       }
     }
     if (this.lan?.peers) {
       for (const peer of this.lan.peers.values()) {
-        if (peer.alive) {
-          if (peer.team === TEAM.CT) {
+        if (peer.team === TEAM.CT) {
+          ctTotal++;
+          if (peer.alive) {
             ctAlive++;
-          } else if (peer.team === TEAM.T) {
+          }
+        } else if (peer.team === TEAM.T) {
+          tTotal++;
+          if (peer.alive) {
             tAlive++;
           }
         }
       }
     }
+
+    // In hosted LAN matches (e.g. Strict PvP), if an entire team disconnects leaving 0 combatants
+    // on either side, pause elimination victory loops instead of awarding instant free wins!
+    if (this.isLanMatch && (ctTotal === 0 || tTotal === 0)) {
+      if (!this._waitingForOpponentShown) {
+        this._waitingForOpponentShown = true;
+        this.hud?.showBanner?.(
+          'WAITING FOR OPPONENT',
+          'An opposing team is empty — wait for a player to join or press ESC → Return to Lobby.',
+          5.0,
+          '#f0b23a'
+        );
+      }
+      return;
+    }
+    this._waitingForOpponentShown = false;
+
     const elim = this.match.checkElimination({
       ctAlive,
       tAlive,

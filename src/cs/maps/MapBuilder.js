@@ -394,6 +394,7 @@ export class MapBuilder {
     this._sharedPropMats = null;
     this._sharedPropGeos = null;
     this._lastRenderer = renderer;
+    this._softwareWebGL = Boolean(textureFactory?.softwareWebGL);
     this._envRenderTarget = null;
     this._envBuildId = 0;
     this._envCapturedForBuildId = -1;
@@ -510,6 +511,9 @@ export class MapBuilder {
   }
 
   _enhancePropMaterial(mat, opts = {}) {
+    if (this._softwareWebGL) {
+      return mat;
+    }
     return enhanceWorldMaterial(mat, {
       noiseTex: this._noiseTexture,
       macroScale: 0.09,
@@ -1109,23 +1113,26 @@ export class MapBuilder {
 
     // If a renderer was supplied to constructor, capture IBL immediately; otherwise allow
     // CSGame to call captureEnvironment(renderer) explicitly or lazily fall back on first render.
-    if (this._lastRenderer) {
-      this.captureEnvironment(this._lastRenderer);
-    } else if (this._skyMesh) {
-      const buildId = this._envBuildId;
-      this._skyMesh.onAfterRender = (renderer) => {
-        if (this._skyMesh) {
-          this._skyMesh.onAfterRender = () => {};
-        }
-        if (buildId === this._envBuildId && this._envCapturedForBuildId !== buildId) {
-          this._lastRenderer = renderer;
-          setTimeout(() => {
-            if (buildId === this._envBuildId && this._envCapturedForBuildId !== buildId) {
-              this.captureEnvironment(renderer);
-            }
-          }, 0);
-        }
-      };
+    // Skip 6-face CubeCamera PMREM capture entirely on CPU software WebGL rasterizers.
+    if (!this._softwareWebGL) {
+      if (this._lastRenderer) {
+        this.captureEnvironment(this._lastRenderer);
+      } else if (this._skyMesh) {
+        const buildId = this._envBuildId;
+        this._skyMesh.onAfterRender = (renderer) => {
+          if (this._skyMesh) {
+            this._skyMesh.onAfterRender = () => {};
+          }
+          if (buildId === this._envBuildId && this._envCapturedForBuildId !== buildId) {
+            this._lastRenderer = renderer;
+            setTimeout(() => {
+              if (buildId === this._envBuildId && this._envCapturedForBuildId !== buildId) {
+                this.captureEnvironment(renderer);
+              }
+            }, 0);
+          }
+        };
+      }
     }
   }
 
@@ -1601,7 +1608,7 @@ export class MapBuilder {
     this._atmosphereTime += safeDt;
 
     WORLD_ATMOSPHERE.uTime.value = this._atmosphereTime;
-    if (this._skyMaterial) {
+    if (this._skyMaterial?.uniforms?.uTime) {
       this._skyMaterial.uniforms.uTime.value = this._atmosphereTime;
     }
     if (this._sharedPropMats?.brazierFlame) {
@@ -1648,8 +1655,20 @@ export class MapBuilder {
   }
 
   _buildSky(theme) {
-    const skyGeo = new THREE.SphereGeometry(220, 40, 24);
-    const skyMat = this._trackMaterial(createHdrSkyMaterial(theme, this._noiseTexture));
+    const skyGeo = new THREE.SphereGeometry(
+      220,
+      this._softwareWebGL ? 16 : 40,
+      this._softwareWebGL ? 12 : 24
+    );
+    const skyMat = this._trackMaterial(
+      this._softwareWebGL
+        ? new THREE.MeshBasicMaterial({
+            color: theme?.skyTop ?? 0x4482d8,
+            side: THREE.BackSide,
+            depthWrite: false,
+          })
+        : createHdrSkyMaterial(theme, this._noiseTexture)
+    );
     const sky = new THREE.Mesh(skyGeo, skyMat);
     sky.name = 'hdr_sky_dome';
     sky.renderOrder = -10;
@@ -3136,6 +3155,9 @@ export class MapBuilder {
    * (strictly non-colliding, high above eye level, clear of decals/vents/conduits).
    */
   _buildParallaxWindows(mapData) {
+    if (this._softwareWebGL) {
+      return;
+    }
     const quadGeo = this._sharedPropGeos.parallaxQuad;
 
     // 1. Data-driven parallax_window props (supports desert_shutter, temple_alcove, industrial_clerestory!)
@@ -3258,6 +3280,9 @@ export class MapBuilder {
    * sub-pixel energy conservation (`min(1.0, px * px / 4.0)`), and directional sun forward-scatter.
    */
   _buildAmbientDust(bounds, theme) {
+    if (this._softwareWebGL) {
+      return;
+    }
     const count = 1600;
     const rng = makePropRng((theme.fogColor || 0x123456) ^ 0x9e3779b9);
     const positions = new Float32Array(count * 3);

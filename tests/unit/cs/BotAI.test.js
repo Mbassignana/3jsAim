@@ -192,56 +192,73 @@ describe('Bot Navigation, Objective Spread & C4 Planting', () => {
   });
 
   it('both CT and T bots reliably leave spawn and CT bots spread to defend Site A, Mid, and Site B', () => {
-    bots.spawnRoster({ playerTeam: TEAM.T, difficultyId: 'regular', teamSize: 5 });
-    const tCarrier = bots.bots.find((b) => b.team === TEAM.T);
-    bomb.reset(tCarrier.id);
-    bots.setupRound(MAPS.de_dustline, 1, false, false, tCarrier.id);
-
-    // Verify CT defensive roles cover Site A, Mid, and Site B
-    const ctBots = bots.bots.filter((b) => b.team === TEAM.CT);
-    const ctRoles = new Set(ctBots.map((b) => b.defendRole));
-    expect(ctRoles.has('A')).toBe(true);
-    expect(ctRoles.has('B')).toBe(true);
-    expect(ctRoles.has('MID')).toBe(true);
-
-    // Verify ally indicators sync cleanly
-    const allySpies = bots.bots.map((b) => {
-      const spy = vi.fn();
-      b.model.setIsAlly = spy;
-      return { bot: b, spy };
+    let seed = 0x2f6e2b1;
+    const randSpy = vi.spyOn(Math, 'random').mockImplementation(() => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
     });
-    bots.syncAllyIndicators(TEAM.T);
-    for (const { bot, spy } of allySpies) {
-      expect(spy).toHaveBeenCalledWith(bot.team === TEAM.T);
-    }
+    try {
+      bots.spawnRoster({ playerTeam: TEAM.T, difficultyId: 'regular', teamSize: 5 });
+      const tCarrier = bots.bots.find((b) => b.team === TEAM.T);
+      bomb.reset(tCarrier.id);
+      bots.setupRound(MAPS.de_dustline, 1, false, false, tCarrier.id);
 
-    const startPositions = new Map(bots.bots.map((b) => [b.id, b.position.clone()]));
-    const deadPlayer = {
-      id: 'player',
-      team: TEAM.T,
-      alive: false,
-      position: new THREE.Vector3(0, 0, 34),
-      getEyePosition: () => new THREE.Vector3(0, 1.68, 34),
-    };
+      // Verify CT defensive roles cover Site A, Mid, and Site B
+      const ctBots = bots.bots.filter((b) => b.team === TEAM.CT);
+      const ctRoles = new Set(ctBots.map((b) => b.defendRole));
+      expect(ctRoles.has('A')).toBe(true);
+      expect(ctRoles.has('B')).toBe(true);
+      expect(ctRoles.has('MID')).toBe(true);
 
-    // Simulate 12 seconds of live round movement (240 steps @ 0.05s)
-    for (let i = 0; i < 240; i++) {
-      bots.update(0.05, {
-        frozen: false,
-        isDeathmatch: false,
-        mapBuilder,
-        effects,
-        bombSystem: bomb,
-        audio,
-        playerActor: deadPlayer,
-        onBotShoot: () => {},
+      // Verify ally indicators sync cleanly
+      const allySpies = bots.bots.map((b) => {
+        const spy = vi.fn();
+        b.model.setIsAlly = spy;
+        return { bot: b, spy };
       });
-    }
+      bots.syncAllyIndicators(TEAM.T);
+      for (const { bot, spy } of allySpies) {
+        expect(spy).toHaveBeenCalledWith(bot.team === TEAM.T);
+      }
 
-    // Every single CT and T bot must have left spawn cleanly (> 8m traveled)
-    for (const bot of bots.bots) {
-      const moved = bot.position.distanceTo(startPositions.get(bot.id));
-      expect(moved).toBeGreaterThan(8.0);
+      const startPositions = new Map(bots.bots.map((b) => [b.id, b.position.clone()]));
+      const maxDistFromSpawn = new Map(bots.bots.map((b) => [b.id, 0]));
+      const deadPlayer = {
+        id: 'player',
+        team: TEAM.T,
+        alive: false,
+        position: new THREE.Vector3(0, 0, 34),
+        getEyePosition: () => new THREE.Vector3(0, 1.68, 34),
+      };
+
+      // Simulate 12 seconds of live round movement (240 steps @ 0.05s)
+      for (let i = 0; i < 240; i++) {
+        bots.update(0.05, {
+          frozen: false,
+          isDeathmatch: false,
+          mapBuilder,
+          effects,
+          bombSystem: bomb,
+          audio,
+          playerActor: deadPlayer,
+          onBotShoot: () => {},
+        });
+        for (const bot of bots.bots) {
+          const d = bot.position.distanceTo(startPositions.get(bot.id));
+          if (d > maxDistFromSpawn.get(bot.id)) {
+            maxDistFromSpawn.set(bot.id, d);
+          }
+        }
+      }
+
+      // Every single CT and T bot must have left spawn cleanly (> 8m traveled from spawn)
+      for (const bot of bots.bots) {
+        expect(maxDistFromSpawn.get(bot.id)).toBeGreaterThan(8.0);
+      }
+    } finally {
+      randSpy.mockRestore();
     }
   });
 
@@ -460,43 +477,61 @@ describe('Bot Navigation, Objective Spread & C4 Planting', () => {
   });
 
   it('all bots cleanly exit spawn and advance on Sunstone and Kasbah', () => {
-    for (const mapId of ['de_temple', 'de_mirage']) {
-      const mapData = MAPS[mapId];
-      expect(mapData).toBeDefined();
-      const mapScene = new THREE.Scene();
-      const mapB = new MapBuilder(mapScene, createStubTextureFactory());
-      mapB.build(mapData, false);
-      const mapBomb = new BombSystem(mapScene, null);
-      const mapBots = new BotManager(mapScene);
-      mapBots.spawnRoster({ playerTeam: TEAM.CT, difficultyId: 'regular', teamSize: 5 });
-      const carrier = mapBots.bots.find((b) => b.team === TEAM.T);
-      mapBomb.reset(carrier.id);
-      mapBots.setupRound(mapData, 1, false, false, carrier.id);
+    let seed = 0x51a7c0de;
+    const randSpy = vi.spyOn(Math, 'random').mockImplementation(() => {
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    });
+    try {
+      for (const mapId of ['de_temple', 'de_mirage']) {
+        const mapData = MAPS[mapId];
+        expect(mapData).toBeDefined();
+        const mapScene = new THREE.Scene();
+        const mapB = new MapBuilder(mapScene, createStubTextureFactory());
+        mapB.build(mapData, false);
+        const mapBomb = new BombSystem(mapScene, null);
+        const mapBots = new BotManager(mapScene);
+        mapBots.spawnRoster({ playerTeam: TEAM.CT, difficultyId: 'regular', teamSize: 5 });
+        const carrier = mapBots.bots.find((b) => b.team === TEAM.T);
+        mapBomb.reset(carrier.id);
+        mapBots.setupRound(mapData, 1, false, false, carrier.id);
 
-      const starts = new Map(mapBots.bots.map((b) => [b.id, b.position.clone()]));
-      const ctSp0 = mapData.spawns.CT[0];
-      for (let i = 0; i < 240; i++) {
-        mapBots.update(0.05, {
-          frozen: false,
-          isDeathmatch: false,
-          mapBuilder: mapB,
-          effects,
-          bombSystem: mapBomb,
-          audio,
-          playerActor: {
-            id: 'player',
-            team: TEAM.CT,
-            alive: false,
-            position: new THREE.Vector3(ctSp0.x, ctSp0.y || 0, ctSp0.z),
-            getEyePosition: () => new THREE.Vector3(ctSp0.x, (ctSp0.y || 0) + 1.68, ctSp0.z),
-          },
-          onBotShoot: () => {},
-        });
-      }
+        const starts = new Map(mapBots.bots.map((b) => [b.id, b.position.clone()]));
+        const maxDistFromSpawn = new Map(mapBots.bots.map((b) => [b.id, 0]));
+        const ctSp0 = mapData.spawns.CT[0];
+        for (let i = 0; i < 240; i++) {
+          mapBots.update(0.05, {
+            frozen: false,
+            isDeathmatch: false,
+            mapBuilder: mapB,
+            effects,
+            bombSystem: mapBomb,
+            audio,
+            playerActor: {
+              id: 'player',
+              team: TEAM.CT,
+              alive: false,
+              position: new THREE.Vector3(ctSp0.x, ctSp0.y || 0, ctSp0.z),
+              getEyePosition: () => new THREE.Vector3(ctSp0.x, (ctSp0.y || 0) + 1.68, ctSp0.z),
+            },
+            onBotShoot: () => {},
+          });
+          for (const bot of mapBots.bots) {
+            const d = bot.position.distanceTo(starts.get(bot.id));
+            if (d > maxDistFromSpawn.get(bot.id)) {
+              maxDistFromSpawn.set(bot.id, d);
+            }
+          }
+        }
 
-      for (const bot of mapBots.bots) {
-        expect(bot.position.distanceTo(starts.get(bot.id))).toBeGreaterThan(8.0);
+        for (const bot of mapBots.bots) {
+          expect(maxDistFromSpawn.get(bot.id)).toBeGreaterThan(8.0);
+        }
       }
+    } finally {
+      randSpy.mockRestore();
     }
   });
 

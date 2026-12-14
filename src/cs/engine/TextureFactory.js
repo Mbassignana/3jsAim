@@ -301,7 +301,8 @@ function createSeededRng(seedStr) {
 }
 
 export class TextureFactory {
-  constructor() {
+  constructor({ softwareWebGL = false } = {}) {
+    this.softwareWebGL = Boolean(softwareWebGL);
     this.baseSets = new Map(); // kind -> { albedo, bump, roughness, clamp }
     this.cache = new Map(); // key -> THREE.CanvasTexture
     this.materials = new Map();
@@ -320,7 +321,7 @@ export class TextureFactory {
   }
 
   _addGrain(ctx, w, h, amount, rng, monochrome = false) {
-    if (!ctx || typeof ctx.getImageData !== 'function') {
+    if (this.softwareWebGL || !ctx || typeof ctx.getImageData !== 'function') {
       return;
     }
     const img = ctx.getImageData(0, 0, w, h);
@@ -374,7 +375,13 @@ export class TextureFactory {
     tex.wrapS = clamp ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
     tex.wrapT = clamp ? THREE.ClampToEdgeWrapping : THREE.RepeatWrapping;
     tex.colorSpace = srgb ? THREE.SRGBColorSpace : THREE.NoColorSpace;
-    tex.anisotropy = 8;
+    if (this.softwareWebGL) {
+      tex.anisotropy = 1;
+      tex.generateMipmaps = false;
+      tex.minFilter = THREE.LinearFilter;
+    } else {
+      tex.anisotropy = 8;
+    }
     if (!clamp) {
       tex.repeat.set(repeatX, repeatY);
     }
@@ -386,9 +393,10 @@ export class TextureFactory {
     const albedo = this._createCanvas(w, h);
     const bump = this._createCanvas(w, h);
     const roughness = this._createCanvas(w, h);
-    const aCtx = albedo.getContext('2d');
-    const bCtx = bump.getContext('2d');
-    const rCtx = roughness.getContext('2d');
+    const ctxOpts = { willReadFrequently: true };
+    const aCtx = albedo.getContext('2d', ctxOpts);
+    const bCtx = bump.getContext('2d', ctxOpts);
+    const rCtx = roughness.getContext('2d', ctxOpts);
     if (aCtx && bCtx && rCtx) {
       drawFn(aCtx, bCtx, rCtx, w, h);
     }
@@ -397,7 +405,7 @@ export class TextureFactory {
 
   _buildDecalSingle(w, h, drawFn) {
     const albedo = this._createCanvas(w, h);
-    const aCtx = albedo.getContext('2d');
+    const aCtx = albedo.getContext('2d', { willReadFrequently: true });
     if (aCtx) {
       drawFn(aCtx, w, h);
     }
@@ -3073,6 +3081,24 @@ export class TextureFactory {
     }
 
     const map = this.getTexture(kind, repeatX, repeatY);
+
+    if (this.softwareWebGL) {
+      const lambertExtra = { ...extra };
+      delete lambertExtra.worldShader;
+      delete lambertExtra.roughness;
+      delete lambertExtra.metalness;
+      delete lambertExtra.envMapIntensity;
+      delete lambertExtra.bumpMap;
+      delete lambertExtra.bumpScale;
+      delete lambertExtra.roughnessMap;
+      const mat = new THREE.MeshLambertMaterial({
+        map,
+        ...lambertExtra,
+      });
+      this.materials.set(key, mat);
+      return mat;
+    }
+
     const bumpMap = extra.transparent ? null : this.getBumpTexture(kind, repeatX, repeatY);
     const roughnessMap = extra.transparent
       ? null

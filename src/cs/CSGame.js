@@ -117,10 +117,11 @@ export class CSGame {
       0.08,
       360
     );
-    this.renderer = this._initRenderer();
-    this._isSoftwareWebGL = this._isSoftwareWebGLRenderer(this.renderer);
+    const probedSoftwareWebGL = this._probeSoftwareWebGL();
+    this.renderer = this._initRenderer({ softwareWebGL: probedSoftwareWebGL });
+    this._isSoftwareWebGL = probedSoftwareWebGL || this._isSoftwareWebGLRenderer(this.renderer);
     if (this._isSoftwareWebGL && this.renderer?.setPixelRatio) {
-      this.renderer.setPixelRatio(1);
+      this.renderer.setPixelRatio(0.5);
     }
     if (!hasSavedSettings && this._isSoftwareWebGL) {
       this.settings.graphicsQuality = 'performance';
@@ -131,8 +132,12 @@ export class CSGame {
     }
 
     // Core Subsystems
-    this.textures = new TextureFactory();
-    this.mapBuilder = new MapBuilder(this.scene, this.textures, this.renderer);
+    this.textures = new TextureFactory({ softwareWebGL: this._isSoftwareWebGL });
+    this.mapBuilder = new MapBuilder(
+      this.scene,
+      this.textures,
+      this._isSoftwareWebGL ? null : this.renderer
+    );
     this.postProcess = new PostProcessPipeline(this.renderer, {
       quality: this.settings.graphicsQuality || 'ultra',
       width: window.innerWidth,
@@ -347,32 +352,53 @@ export class CSGame {
     this._animate();
   }
 
-  _isSoftwareWebGLRenderer(renderer) {
+  _isSoftwareWebGLContext(gl) {
+    if (!gl) {
+      return false;
+    }
+    const debugExt = gl.getExtension?.('WEBGL_debug_renderer_info');
+    const unmasked = debugExt ? gl.getParameter?.(debugExt.UNMASKED_RENDERER_WEBGL) : '';
+    const baseRenderer = gl.getParameter?.(gl.RENDERER) || '';
+    return /swiftshader|llvmpipe|software\s+rasterizer|softpipe|subzero/i.test(
+      `${String(unmasked || '')} ${String(baseRenderer)}`
+    );
+  }
+
+  _probeSoftwareWebGL() {
     try {
-      const gl = renderer?.getContext?.();
-      if (!gl) {
+      if (typeof document === 'undefined' || typeof document.createElement !== 'function') {
         return false;
       }
-      const debugExt = gl.getExtension?.('WEBGL_debug_renderer_info');
-      const unmasked = debugExt
-        ? gl.getParameter?.(debugExt.UNMASKED_RENDERER_WEBGL)
-        : gl.getParameter?.(gl.RENDERER);
-      return /swiftshader|llvmpipe|software\s+rasterizer|softpipe/i.test(String(unmasked || ''));
+      const probe = document.createElement('canvas');
+      probe.width = 1;
+      probe.height = 1;
+      const gl = probe.getContext?.('webgl2') || probe.getContext?.('webgl');
+      const isSoft = this._isSoftwareWebGLContext(gl);
+      gl?.getExtension?.('WEBGL_lose_context')?.loseContext?.();
+      return isSoft;
     } catch {
       return false;
     }
   }
 
-  _initRenderer() {
+  _isSoftwareWebGLRenderer(renderer) {
+    try {
+      return this._isSoftwareWebGLContext(renderer?.getContext?.());
+    } catch {
+      return false;
+    }
+  }
+
+  _initRenderer({ softwareWebGL = false } = {}) {
     try {
       const renderer = new THREE.WebGLRenderer({
         canvas: this.canvas,
-        antialias: true,
-        powerPreference: 'high-performance',
+        antialias: !softwareWebGL,
+        powerPreference: softwareWebGL ? 'low-power' : 'high-performance',
       });
-      renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+      renderer.setPixelRatio(softwareWebGL ? 0.5 : Math.min(window.devicePixelRatio || 1, 2));
       renderer.setSize(window.innerWidth, window.innerHeight);
-      renderer.shadowMap.enabled = Boolean(this.settings.shadows);
+      renderer.shadowMap.enabled = softwareWebGL ? false : Boolean(this.settings.shadows);
       renderer.shadowMap.type = THREE.PCFSoftShadowMap;
       renderer.toneMapping = THREE.ACESFilmicToneMapping;
       renderer.toneMappingExposure = 1.06;
@@ -4603,6 +4629,14 @@ export class CSGame {
     }
 
     if (this.state === 'menu' || this.state === 'ended') {
+      // On CPU software rasterizers (e.g., headless CI SwiftShader), throttle menu orbit renders
+      // so background WebGL frames never starve DOM clicks or page navigation.
+      if (this._isSoftwareWebGL) {
+        if (this._lastSoftMenuRender && now - this._lastSoftMenuRender < 140) {
+          return;
+        }
+        this._lastSoftMenuRender = now;
+      }
       // Smooth cinematic 3D orbit scaled dynamically to the current tactical map bounds!
       this.menuFlyAngle += rawDt * 0.13;
       const bounds = this.mapBuilder.currentMap?.bounds;

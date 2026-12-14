@@ -211,11 +211,10 @@ test.describe('Performance', () => {
         const gl = canvas?.getContext('webgl2') || canvas?.getContext('webgl');
         if (gl) {
           const debugExt = gl.getExtension('WEBGL_debug_renderer_info');
-          const rendererStr = debugExt
-            ? gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL)
-            : gl.getParameter(gl.RENDERER);
-          isSoftwareRenderer = /swiftshader|llvmpipe|software\s+rasterizer|softpipe/i.test(
-            String(rendererStr || '')
+          const unmasked = debugExt ? gl.getParameter(debugExt.UNMASKED_RENDERER_WEBGL) : '';
+          const baseRenderer = gl.getParameter(gl.RENDERER) || '';
+          isSoftwareRenderer = /swiftshader|llvmpipe|software\s+rasterizer|softpipe|subzero/i.test(
+            `${String(unmasked || '')} ${String(baseRenderer)}`
           );
         }
       } catch {

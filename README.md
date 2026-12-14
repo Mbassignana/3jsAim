@@ -321,4 +321,4 @@ GitHub Actions ([.github/workflows/ci.yml](./.github/workflows/ci.yml)) runs ESL
 
 ## Credits & License
 
-Built by **MBassignana** ([GitHub](https://github.com/Mbassignana/)) and **TBassignana** ([GitHub](https://github.com/tbassignana)). Released under the **MIT License**.
+Built by **MBassignana** ([GitHub](https://github.com/Mbassignana/)) and **TBassignana** ([GitHub](https://github.com/tbassignana)). Released under the [MIT License](./LICENSE).

@@ -1,4 +1,4 @@
-// Scene manager - creates the town environment with Counter-Strike style aesthetics
+// Scene manager - creates the town environment with tactical FPS aesthetics
 class SceneManager {
     constructor(scene, physicsWorld) {
         this.scene = scene;
@@ -66,7 +66,7 @@ class SceneManager {
         // Main ground plane
         const groundGeometry = new THREE.PlaneGeometry(200, 200);
         const groundMaterial = new THREE.MeshLambertMaterial({ 
-            color: 0x8B7D6B, // Brown/tan color like CS maps
+            color: 0x8B7D6B, // Brown/tan desert ground color
             transparent: true,
             opacity: 0.9
         });
@@ -107,7 +107,7 @@ class SceneManager {
     }
     
     createTownLayout() {
-        // Create a town layout similar to Counter-Strike maps
+        // Create a town layout for tactical FPS gameplay
         this.createMainBuildings();
         this.createWalls();
         this.createProps();

@@ -6,6 +6,10 @@
   "main": "src/main.js",
   "scripts": {
     "dev": "vite",
+    "host": "node scripts/host-lan.js",
+    "dedicated": "node scripts/dedicated-server.js",
+    "dedicated:wan": "node scripts/dedicated-server.js --wan=cloudflare",
+    "server": "node server/lan-server.js",
     "build": "vite build",
     "preview": "vite preview",
     "test": "vitest run",

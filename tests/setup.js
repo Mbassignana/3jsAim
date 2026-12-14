@@ -35,6 +35,7 @@ HTMLCanvasElement.prototype.getContext = vi.fn(function (contextType) {
     return {
       canvas: this,
       fillRect: vi.fn(),
+      strokeRect: vi.fn(),
       clearRect: vi.fn(),
       getImageData: vi.fn(() => ({ data: new Uint8ClampedArray(4) })),
       putImageData: vi.fn(),

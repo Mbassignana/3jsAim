@@ -91,6 +91,13 @@ export class CSGame {
     this.selectedMR = 6;
 
     // Persistent settings & career progression
+    const hasSavedSettings = (() => {
+      try {
+        return Boolean(localStorage.getItem(STORAGE_KEYS.SETTINGS));
+      } catch {
+        return false;
+      }
+    })();
     this.settings = this._loadJSON(STORAGE_KEYS.SETTINGS, { ...DEFAULT_CS_SETTINGS });
     this.career = this._loadJSON(STORAGE_KEYS.CAREER, {
       xp: 0,
@@ -111,6 +118,13 @@ export class CSGame {
       360
     );
     this.renderer = this._initRenderer();
+    if (!hasSavedSettings && this._isSoftwareWebGLRenderer(this.renderer)) {
+      this.settings.graphicsQuality = 'performance';
+      this.settings.shadows = false;
+      if (this.renderer?.shadowMap) {
+        this.renderer.shadowMap.enabled = false;
+      }
+    }
 
     // Core Subsystems
     this.textures = new TextureFactory();
@@ -327,6 +341,22 @@ export class CSGame {
     // Expose safe debug/test handle
     window.tacticalStrikeGame = this;
     this._animate();
+  }
+
+  _isSoftwareWebGLRenderer(renderer) {
+    try {
+      const gl = renderer?.getContext?.();
+      if (!gl) {
+        return false;
+      }
+      const debugExt = gl.getExtension?.('WEBGL_debug_renderer_info');
+      const unmasked = debugExt
+        ? gl.getParameter?.(debugExt.UNMASKED_RENDERER_WEBGL)
+        : gl.getParameter?.(gl.RENDERER);
+      return /swiftshader|llvmpipe|software\s+rasterizer|softpipe/i.test(String(unmasked || ''));
+    } catch {
+      return false;
+    }
   }
 
   _initRenderer() {
@@ -853,10 +883,9 @@ export class CSGame {
           : { wsUrl: targetWsUrl, serverInfo: null }
       );
       this._detectAndRenderLanServer([targetWsUrl], { preserveUrlInput: true });
-    } else {
-      this._detectAndRenderLanServer();
-      this._scanLanServers?.();
     }
+    // Without an invite URL, defer LAN probing until the user opens the LAN Multiplayer tab
+    // so single-player visits never emit ERR_CONNECTION_REFUSED console errors on port 8085.
   }
 
   async _fetchLobbyMeta(wsUrl, token = null) {

@@ -11,13 +11,23 @@ coverage/
 # Playwright
 playwright-report/
 test-results/
+blob-report/
+playwright/.cache/
 
-# IDE
+# IDE & Editors
 .idea/
 .vscode/
 *.swp
 *.swo
 *~
+
+# Local Agent Context
+.claude/
+.cursor/
+.gemini/
+.codex/
+CLAUDE.md
+AGENTS.md
 
 # OS
 .DS_Store
@@ -28,10 +38,13 @@ Thumbs.db
 .env.local
 .env.*.local
 
-# Logs
+# Logs & Temp
 *.log
+*.tmp
 npm-debug.log*
 
 # Cache
 .cache/
 .parcel-cache/
+.eslintcache
+*.tsbuildinfo

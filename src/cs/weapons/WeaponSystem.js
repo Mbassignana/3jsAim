@@ -53,9 +53,44 @@ export class CSWeaponSystem {
     this.inspectTimer = 0;
     this.inspectDuration = 1.65;
 
+    // Talon Blade melee choreography & backstab stance
+    this.knifeAttackType = null; // 'slash_left' | 'slash_right' | 'stab'
+    this.knifeSwingTimer = 0;
+    this.knifeSwingDuration = 0;
+    this.knifeSlashCombo = 0;
+    this.knifeBackstabReady = false;
+
+    // Sustained fire barrel heat (0..1) for subtle barrel heat glow & cooling smoke
+    this.barrelHeat = 0;
+
+    // Grenade pin-pull choreography
+    this.grenadePinTimer = 0;
+    this.grenadePinDuration = 0.28;
+
     // Trigger state for semi-auto
     this.triggerHeld = false;
     this.semiAutoLock = false;
+  }
+
+  /**
+   * True when an equipped pistol has run dry (locks 3D slide open exposing chrome chamber).
+   */
+  isEmptySlideLock() {
+    const active = this.getActiveWeapon();
+    return Boolean(
+      active &&
+      active.def?.category === WEAPON_CATEGORY.PISTOL &&
+      active.def.clipSize > 0 &&
+      active.ammo === 0 &&
+      !this.isReloading
+    );
+  }
+
+  get knifeSwingProgress() {
+    if (this.knifeSwingDuration <= 0 || this.knifeSwingTimer <= 0) {
+      return 0;
+    }
+    return Math.max(0, Math.min(1, 1 - this.knifeSwingTimer / this.knifeSwingDuration));
   }
 
   get reloadProgress() {
@@ -374,6 +409,9 @@ export class CSWeaponSystem {
       this.lastFireTime = nowMs;
       this.visualKick = 1.0;
       this.inspectTimer = 0;
+      this.knifeAttackType = 'stab';
+      this.knifeSwingDuration = 0.44;
+      this.knifeSwingTimer = this.knifeSwingDuration;
       return { type: 'knife_alt', weapon: def };
     }
 
@@ -440,7 +478,11 @@ export class CSWeaponSystem {
       this.lastFireTime = nowMs;
       this.visualKick = 0.85;
       this.inspectTimer = 0;
-      return { type: 'knife_primary', weapon: def };
+      this.knifeAttackType = this.knifeSlashCombo % 2 === 0 ? 'slash_left' : 'slash_right';
+      this.knifeSlashCombo++;
+      this.knifeSwingDuration = 0.29;
+      this.knifeSwingTimer = this.knifeSwingDuration;
+      return { type: 'knife_primary', weapon: def, slashSide: this.knifeAttackType };
     }
 
     if (this.burstRemaining > 0) {
@@ -528,6 +570,13 @@ export class CSWeaponSystem {
     this.recoilYaw = Math.max(-0.14, Math.min(0.14, this.recoilYaw + yawStep * 0.52));
     this.visualKick = Math.min(1.3, this.visualKick + (def.recoilKick || 0.02) * 16);
     this.spreadBloom = Math.min(0.08, this.spreadBloom + (def.recoilKick || 0.02) * 0.48);
+    if (
+      def.automatic ||
+      def.category === WEAPON_CATEGORY.RIFLE ||
+      def.category === WEAPON_CATEGORY.SMG
+    ) {
+      this.barrelHeat = Math.min(1, this.barrelHeat + (def.automatic ? 0.095 : 0.065));
+    }
 
     const isManualCycle = Boolean(def.isBoltAction || def.isPumpAction);
     const wasScoped = Boolean(def.hasScope && this.zoomLevel > 0);
@@ -574,6 +623,22 @@ export class CSWeaponSystem {
 
     if (this.inspectTimer > 0) {
       this.inspectTimer = Math.max(0, this.inspectTimer - dt);
+    }
+
+    if (this.knifeSwingTimer > 0) {
+      this.knifeSwingTimer = Math.max(0, this.knifeSwingTimer - dt);
+      if (this.knifeSwingTimer <= 0) {
+        this.knifeAttackType = null;
+        this.knifeSwingDuration = 0;
+      }
+    }
+
+    if (this.grenadePinTimer > 0) {
+      this.grenadePinTimer = Math.max(0, this.grenadePinTimer - dt);
+    }
+
+    if (this.barrelHeat > 0) {
+      this.barrelHeat = Math.max(0, this.barrelHeat - dt * 0.24);
     }
 
     // Handle bolt-action sniper cocking & pump-action shotgun cycling + mid-cycle shell ejection

@@ -890,6 +890,46 @@ export class EffectsManager {
       return;
     }
 
+    if (kind === 'sand') {
+      // Sunlit desert sand burst + fine grit cloud
+      for (let i = 0; i < 3; i++) {
+        const puffMat = this._acquireMaterial('smokePuff', 0xe0c088, 0.58);
+        const puff = new THREE.Sprite(puffMat);
+        puff.position.copy(point).addScaledVector(normal || UP_VEC, 0.05);
+        puff.scale.setScalar(0.28 + Math.random() * 0.16);
+        this._pushParticle({
+          mesh: puff,
+          vx: nx * 1.15 + (Math.random() - 0.5) * 1.1,
+          vy: 0.55 + Math.random() * 0.65,
+          vz: nz * 1.15 + (Math.random() - 0.5) * 1.1,
+          gravity: 1.4,
+          growRate: 2.0,
+          baseOpacity: 0.58,
+          life: 0.34 + Math.random() * 0.18,
+          maxLife: 0.52,
+        });
+      }
+      for (let i = 0; i < 5; i++) {
+        const mat = this._acquireMaterial('solidParticle', i % 2 === 0 ? 0xd9b372 : 0xb58e52, 0.92);
+        const mesh = new THREE.Mesh(this.particleGeo, mat);
+        mesh.position.copy(point);
+        mesh.scale.setScalar(0.5 + Math.random() * 0.45);
+        const speed = 2.0 + Math.random() * 2.2;
+        this._pushParticle({
+          mesh,
+          vx: nx * speed + (Math.random() - 0.5) * 2.8,
+          vy: Math.max(0.7, ny * speed + Math.random() * 2.0),
+          vz: nz * speed + (Math.random() - 0.5) * 2.8,
+          gravity: 13.5,
+          spin: true,
+          baseOpacity: 0.92,
+          life: 0.25 + Math.random() * 0.2,
+          maxLife: 0.45,
+        });
+      }
+      return;
+    }
+
     // Wall / stone / dust / metal impact: realistic dust puff + hot sparks!
     const isMetal = kind === 'metal';
     const puffCount = isMetal ? 1 : 2;

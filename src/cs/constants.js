@@ -237,6 +237,9 @@ export const DEFAULT_CS_SETTINGS = {
   crosshairGap: 4,
   crosshairThickness: 2,
   crosshairDot: false,
+  crosshairOutline: true,
+  crosshairOpacity: 1.0,
+  leftHanded: false,
   showFps: true,
   graphicsQuality: 'ultra', // 'ultra' | 'high' | 'performance'
   shadows: true,

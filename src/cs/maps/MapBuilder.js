@@ -9,6 +9,7 @@
  */
 
 import * as THREE from 'three';
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
 
 import {
   createHdrSkyMaterial,
@@ -18,6 +19,35 @@ import {
   syncWorldAtmosphere,
   WORLD_ATMOSPHERE,
 } from '../engine/WorldShaders.js';
+
+function resolveImpactSurface(texKind = '') {
+  if (texKind === 'crate' || texKind === 'wood_door') {
+    return 'wood';
+  }
+  if (texKind.startsWith('container_') || texKind === 'metal_catwalk' || texKind === 'steel_beam') {
+    return 'metal';
+  }
+  if (
+    texKind === 'sand_ground' ||
+    texKind === 'sandstone_wall' ||
+    texKind === 'kasbah_ground' ||
+    texKind === 'kasbah_wall'
+  ) {
+    return 'sand';
+  }
+  return 'concrete';
+}
+
+function scaleGeometryUVs(geo, repX, repY) {
+  const uv = geo?.attributes?.uv;
+  if (!uv || (repX === 1 && repY === 1)) {
+    return;
+  }
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, uv.getX(i) * repX, uv.getY(i) * repY);
+  }
+  uv.needsUpdate = true;
+}
 
 function makePropRng(seed) {
   let s = seed >>> 0;
@@ -1000,6 +1030,12 @@ export class MapBuilder {
         : mapData.id === 'de_dustline' && (mapData.bounds?.maxX ?? 40) <= 44
           ? [{ minX: -39.5, maxX: -13.5, minZ: -8.5, maxZ: 15.5 }]
           : [];
+
+    // Group static architectural boxes & crates by (texKind, wallbangable) so we merge each group
+    // into a single draw call (cuts Sandstorm draw calls 3-5x while keeping wallbang & surface tags intact!)
+    const boxBatches = new Map();
+    const crateShadowGeos = [];
+
     for (const b of mapData.boxes) {
       const texKind = b.tex || 'sandstone_wall';
       const isCrate = texKind === 'crate';
@@ -1035,18 +1071,25 @@ export class MapBuilder {
         texKind === 'concrete_wall' || texKind === 'plaster_wall' || texKind === 'kasbah_plaster';
       const repX = isCrate ? 1 : Math.max(1, Math.round(Math.max(b.w, b.d) / 3.8));
       const repY = isCrate || hasVerticalBands ? 1 : Math.max(1, Math.round(b.h / 3.8));
-      const mat = this.textureFactory.getMaterial(texKind, repX, repY, { vertexColors: true });
-      const mesh = new THREE.Mesh(geo, mat);
-      mesh.position.set(b.x, b.y + b.h / 2, b.z);
-      mesh.castShadow = shadowsEnabled;
-      mesh.receiveShadow = shadowsEnabled;
-      mesh.userData = {
-        isWorld: true,
-        wallbangable: Boolean(b.wallbangable),
-        materialKind: texKind,
-      };
-      this.mapGroup.add(mesh);
-      this.worldMeshes.push(mesh);
+      scaleGeometryUVs(geo, repX, repY);
+      geo.translate(b.x, b.y + b.h / 2, b.z);
+
+      const wallbangable = Boolean(b.wallbangable);
+      const batchKey = `${texKind}|${wallbangable ? 1 : 0}`;
+      let batch = boxBatches.get(batchKey);
+      if (!batch) {
+        batch = { texKind, wallbangable, geos: [] };
+        boxBatches.set(batchKey, batch);
+      }
+      batch.geos.push(geo);
+
+      // Soft grounded contact shadow under floor crates/containers (even when shadow maps are off!)
+      if ((isCrate || isContainer) && b.y <= 0.12) {
+        const sGeo = new THREE.PlaneGeometry(b.w + 0.36, b.d + 0.36);
+        sGeo.rotateX(-Math.PI / 2);
+        sGeo.translate(b.x, 0.018, b.z);
+        crateShadowGeos.push(sGeo);
+      }
 
       this.colliders.push({
         minX: b.x - b.w / 2,
@@ -1055,11 +1098,62 @@ export class MapBuilder {
         maxY: b.y + b.h,
         minZ: b.z - b.d / 2,
         maxZ: b.z + b.d / 2,
-        wallbangable: Boolean(b.wallbangable),
+        wallbangable,
+        surface: resolveImpactSurface(texKind),
       });
 
       if (theme.addWallCornices) {
         this._addWallCornice(b, shadowsEnabled);
+      }
+    }
+
+    for (const batch of boxBatches.values()) {
+      const mat = this.textureFactory.getMaterial(batch.texKind, 1, 1, { vertexColors: true });
+      const merged = batch.geos.length === 1 ? batch.geos[0] : mergeGeometries(batch.geos, false);
+      if (batch.geos.length > 1) {
+        for (const g of batch.geos) {
+          g.dispose();
+        }
+      }
+      if (!merged) {
+        continue;
+      }
+      merged.computeBoundingSphere();
+      const mesh = new THREE.Mesh(merged, mat);
+      mesh.castShadow = shadowsEnabled;
+      mesh.receiveShadow = shadowsEnabled;
+      mesh.userData = {
+        isWorld: true,
+        wallbangable: batch.wallbangable,
+        materialKind: batch.texKind,
+        surface: resolveImpactSurface(batch.texKind),
+      };
+      this.mapGroup.add(mesh);
+      this.worldMeshes.push(mesh);
+    }
+
+    if (crateShadowGeos.length > 0) {
+      const mergedShadows =
+        crateShadowGeos.length === 1 ? crateShadowGeos[0] : mergeGeometries(crateShadowGeos, false);
+      if (crateShadowGeos.length > 1) {
+        for (const g of crateShadowGeos) {
+          g.dispose();
+        }
+      }
+      if (mergedShadows) {
+        const shadowMat = this._trackMaterial(
+          new THREE.MeshBasicMaterial({
+            color: 0x05080d,
+            transparent: true,
+            opacity: 0.28,
+            depthWrite: false,
+            polygonOffset: true,
+            polygonOffsetFactor: -1,
+          })
+        );
+        const shadowMesh = new THREE.Mesh(mergedShadows, shadowMat);
+        shadowMesh.name = 'crate_contact_shadows';
+        this.mapGroup.add(shadowMesh);
       }
     }
 

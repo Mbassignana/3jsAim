@@ -19,6 +19,8 @@ import {
   STORAGE_KEYS,
   TEAM,
 } from './constants.js';
+import { DamageTracker } from './core/DamageTracker.js';
+import { RadarIntel } from './core/RadarIntel.js';
 import { EffectsManager } from './engine/EffectsManager.js';
 import { PostProcessPipeline } from './engine/PostProcessPipeline.js';
 import { TextureFactory } from './engine/TextureFactory.js';
@@ -45,6 +47,12 @@ import {
   wsUrlToHttpInfoUrl,
 } from './net/LanClient.js';
 import { PlayerController } from './player/PlayerController.js';
+import {
+  computeBackstabCheck,
+  countOccludingWalls,
+  hasLineOfSight,
+  resolveMeleeSweepCandidate,
+} from './sim/SharedSim.js';
 import { HUDManager } from './ui/HUDManager.js';
 import {
   ARMS_RACE_LADDER,
@@ -146,10 +154,18 @@ export class CSGame {
     });
     this.viewmodel = new ViewmodelRenderer();
     this.viewmodel.setSkin(this.activeSkinId);
+    this.viewmodel.setLeftHanded(Boolean(this.settings.leftHanded));
     this.effects = new EffectsManager(this.scene);
     this.audio = new CSAudioEngine();
     this.audio.setVolume(this.settings.volume);
     this.audio.setVoiceEnabled(this.settings.voiceAnnouncer);
+    this.audio.setOcclusionProvider((listenerPos, soundPos) =>
+      countOccludingWalls(listenerPos, soundPos, this.mapBuilder?.colliders || [])
+    );
+    this.radarIntel = new RadarIntel();
+    this.damageTracker = new DamageTracker();
+    this._killerCamPos = null;
+    this._killerCamTimer = 0;
 
     this.playerCtrl = new PlayerController(this.camera);
     this.weapons = new CSWeaponSystem();
@@ -230,6 +246,7 @@ export class CSGame {
 
     // HUD & Menu Controller
     this.hud = new HUDManager({
+      softwareWebGL: this._isSoftwareWebGL,
       onSelectMode: (mode) => {
         this.selectedMode = mode;
         if (mode === GAME_MODE.AIM_RANGE) {
@@ -519,6 +536,11 @@ export class CSGame {
       this.postProcess.setQuality(val);
       this.mapBuilder.setVolumetricsActive?.(this.postProcess.isVolumetricsActive());
       this._prewarmShaders?.();
+    } else if (key === 'leftHanded') {
+      this.viewmodel?.setLeftHanded?.(Boolean(val));
+    }
+    if (String(key).startsWith('crosshair')) {
+      this.hud?.renderCrosshairPreview?.(this.settings);
     }
   }
 
@@ -826,6 +848,7 @@ export class CSGame {
         attackerTeam,
         weaponId: msg.weaponId || 'ak47',
         isHeadshot: msg.isHeadshot,
+        isBackstab: Boolean(msg.isBackstab),
         attackerPos: peer?.pos || null,
       });
     };
@@ -837,6 +860,18 @@ export class CSGame {
           this.effects.spawnTracer(msg.origin, msg.end);
         }
         this.audio.playWeaponFire(def?.soundProfile || 'ak47', msg.origin);
+        const peer = msg.id ? this.lan.getPeerById?.(msg.id) : null;
+        if (peer && peer.team !== this.player.team && peer.team !== TEAM.SPECTATOR) {
+          this.radarIntel?.recordGunshot(
+            peer.id,
+            peer.pos || msg.origin,
+            performance.now() / 1000,
+            {
+              suppressed: Boolean(def?.suppressed),
+              team: peer.team,
+            }
+          );
+        }
       }
     };
 
@@ -850,6 +885,12 @@ export class CSGame {
           this.effects.spawnTracer(msg.origin, msg.end, 0xffd180);
         }
         this.audio.playWeaponFire(def?.soundProfile || 'ak47', msg.origin);
+        if (msg.botId && msg.botTeam !== this.player.team) {
+          this.radarIntel?.recordGunshot(msg.botId, msg.origin, performance.now() / 1000, {
+            suppressed: Boolean(def?.suppressed),
+            team: msg.botTeam,
+          });
+        }
       }
       if (
         msg.targetPeerId &&
@@ -1213,8 +1254,37 @@ export class CSGame {
       matchState: welcomeData?.matchState || lobby.matchState || null,
       spawnPos: welcomeData?.spawnPos || null,
       aliveNow: welcomeData?.aliveNow,
+      worldEffects: welcomeData?.worldEffects || lobby.matchState?.worldEffects || null,
       isDedicated: true,
     });
+  }
+
+  _hydrateJoinInProgressEffects(worldEffects) {
+    if (!worldEffects || !this.effects) {
+      return;
+    }
+    if (Array.isArray(worldEffects.smokes)) {
+      for (const sm of worldEffects.smokes) {
+        if (sm?.pos && (sm.ttl ?? 1) > 0.5) {
+          this.effects.spawnSmoke?.(
+            new THREE.Vector3(sm.pos.x || 0, sm.pos.y || 0, sm.pos.z || 0),
+            sm.radius || 4.5,
+            sm.ttl || 12
+          );
+        }
+      }
+    }
+    if (Array.isArray(worldEffects.fires)) {
+      for (const f of worldEffects.fires) {
+        if (f?.pos && (f.ttl ?? 1) > 0.5) {
+          this.effects.spawnFire?.(
+            new THREE.Vector3(f.pos.x || 0, f.pos.y || 0, f.pos.z || 0),
+            f.radius || 3.4,
+            f.ttl || 5
+          );
+        }
+      }
+    }
   }
 
   _handleMapRotate(msg = {}) {
@@ -2069,6 +2139,12 @@ export class CSGame {
     this.state = 'playing';
     this.hud.showScreen('playing');
     this.requestPointerLock();
+    if (msg.worldEffects || msg.matchState?.worldEffects) {
+      CSGame.prototype._hydrateJoinInProgressEffects.call(
+        this,
+        msg.worldEffects || msg.matchState?.worldEffects
+      );
+    }
   }
 
   _startNewRound(isPistolReset = false, lanOpts = {}) {
@@ -2076,6 +2152,11 @@ export class CSGame {
     this.effects.clearRoundEffects();
     this.grenades.clear();
     this.droppedWeapons.clear();
+    this.radarIntel?.reset();
+    this.damageTracker?.resetRound();
+    this.hud?.hideDamageSummary?.();
+    this._killerCamPos = null;
+    this._killerCamTimer = 0;
     this._clearMovementKeys();
     this.weapons.setTrigger(false);
     this.fastForward = false;
@@ -2593,6 +2674,7 @@ export class CSGame {
     if (shot.type === 'throw_grenade') {
       const removed = this.weapons.consumeActiveGrenade();
       if (removed) {
+        this.weapons.grenadePinTimer = this.weapons.grenadePinDuration || 0.28;
         const origin = this.playerCtrl.getEyePosition();
         const dir = this.playerCtrl.getForwardDirection();
         this.grenades.throwGrenade({
@@ -2672,99 +2754,183 @@ export class CSGame {
     }
   }
 
-  _performKnifeSwing(weaponDef, isHeavy) {
-    const eye = this.playerCtrl.getEyePosition();
-    const dir = this.playerCtrl.getForwardDirection();
-    this.raycaster.set(eye, dir);
-    this.raycaster.far = weaponDef.range;
-
-    const targets = [
-      ...this.bots.getAllHitboxMeshes(),
-      ...this.aimRange.getHitboxMeshes(),
-      ...this.lan.getPeerHitboxMeshes(),
-      ...(this.lan.getRemoteBotHitboxMeshes?.() || []),
-    ];
-    const hits = this.raycaster.intersectObjects(targets, false);
-    if (hits.length === 0) {
-      return;
-    }
-
-    const hit = hits[0];
-    const { entityId, isRangeTarget, isRemotePeer, isRemoteBot } = hit.object.userData;
-    const dmg = isHeavy ? weaponDef.altDamage : weaponDef.damage;
-    const allowFriendly = Boolean(this.isLanMatch && this.lanSettings?.friendlyFire);
-
-    if (isRangeTarget) {
-      const res = this.aimRange.handleHit(hit.object, { hpDamage: dmg });
-      if (res) {
-        this.hud.triggerHitMarker(res.isHeadshot, res.killed);
-        this.audio.playBodyHit();
+  _collectMeleeCandidates(allowFriendly) {
+    const list = [];
+    for (const bot of this.bots?.bots || []) {
+      if (bot && bot.alive && (bot.team !== this.player.team || allowFriendly)) {
+        list.push({
+          id: bot.id,
+          kind: 'bot',
+          pos: bot.position,
+          yaw: bot.yaw,
+          isCrouching: Boolean(bot.isCrouching),
+          ref: bot,
+        });
       }
-      return;
     }
-
-    if (isRemotePeer) {
-      const peer = this.lan.getPeerById(entityId);
+    for (const peer of this.lan?.peers?.values?.() || []) {
       if (
         peer &&
+        peer.alive &&
         peer.team !== TEAM.SPECTATOR &&
         (peer.team !== this.player.team || allowFriendly)
       ) {
-        this.lan.sendHit(entityId, 'knife', dmg, 0, false);
-        this.hud.triggerHitMarker(false, false);
-        this.audio.playBodyHit();
-      }
-      return;
-    }
-
-    if (isRemoteBot) {
-      const rBot = this.lan.getRemoteBotById?.(entityId);
-      if (rBot && rBot.alive && (rBot.team !== this.player.team || allowFriendly)) {
-        const botFwd = new THREE.Vector3(-Math.sin(rBot.yaw), 0, -Math.cos(rBot.yaw));
-        const isBackstab = isHeavy && botFwd.dot(dir) > 0.55;
-        const finalDmg = isBackstab ? weaponDef.backstabDamage : dmg;
-        this.lan.sendBotHit({
-          botId: rBot.id,
-          weaponId: 'knife',
-          damage: finalDmg,
-          armorDamage: 0,
-          isHeadshot: false,
-          isWallbang: false,
-          isNoScope: false,
-          hitPoint: { x: hit.point.x, y: hit.point.y, z: hit.point.z },
-          attackerPos: {
-            x: this.playerCtrl.position.x,
-            y: this.playerCtrl.position.y,
-            z: this.playerCtrl.position.z,
-          },
+        list.push({
+          id: peer.id,
+          kind: 'peer',
+          pos: peer.pos,
+          yaw: peer.yaw,
+          isCrouching: Boolean(peer.isCrouching),
+          ref: peer,
         });
-        this.effects.spawnImpactParticles(hit.point, dir.clone().negate(), 'blood');
-        this.hud.triggerHitMarker(false, false);
-        this.audio.playBodyHit();
+      }
+    }
+    for (const rBot of this.lan?.remoteBots?.values?.() || []) {
+      if (rBot && rBot.alive && (rBot.team !== this.player.team || allowFriendly)) {
+        list.push({
+          id: rBot.id,
+          kind: 'remoteBot',
+          pos: rBot.pos || rBot.position,
+          yaw: rBot.yaw,
+          isCrouching: Boolean(rBot.isCrouching),
+          ref: rBot,
+        });
+      }
+    }
+    return list;
+  }
+
+  _performKnifeSwing(weaponDef, isHeavy) {
+    const eye = this.playerCtrl.getEyePosition();
+    const dir = this.playerCtrl.getForwardDirection();
+    const range = isHeavy ? weaponDef.altRange || weaponDef.range || 2.65 : weaponDef.range || 2.85;
+    const dmg = isHeavy ? weaponDef.altDamage : weaponDef.damage;
+    const allowFriendly = Boolean(this.isLanMatch && this.lanSettings?.friendlyFire);
+
+    // Subtle tactile camera roll impulse on melee swing
+    this.playerCtrl.addCameraPunch?.(isHeavy ? -0.016 : -0.008, isHeavy ? 0.014 : 0.009);
+
+    // 1. Check 3jsAim Range targets via center ray first
+    const rangeMeshes = this.aimRange?.getHitboxMeshes?.() || [];
+    if (rangeMeshes.length > 0) {
+      this.raycaster.set(eye, dir);
+      this.raycaster.far = range;
+      const rangeHits = this.raycaster.intersectObjects(rangeMeshes, false);
+      if (rangeHits.length > 0) {
+        const res = this.aimRange.handleHit(rangeHits[0].object, { hpDamage: dmg });
+        if (res) {
+          this.hud.triggerHitMarker(res.isHeadshot, res.killed);
+          this.audio.playKnifeHit?.({ isHeavy, isBackstab: false });
+          return;
+        }
+      }
+    }
+
+    // 2. Wide melee cleave / stab sweep across all living bots, remote bots, & human peers
+    //    with map wall-occlusion checks and pitch-independent horizontal XZ backstab check!
+    const candidates = CSGame.prototype._collectMeleeCandidates.call(this, allowFriendly);
+    const sweepHit = resolveMeleeSweepCandidate(eye, dir, candidates, {
+      range,
+      halfAngleRad: isHeavy ? 0.36 : 0.5, // ~20.6 deg stab cone, ~28.6 deg slash cleave
+      bodyRadius: 0.46,
+      boxes: this.mapBuilder?.colliders || [],
+    });
+
+    if (!sweepHit) {
+      // Check if blade scraped a wall / crate for tactile spark + metallic clang!
+      this.raycaster.set(eye, dir);
+      this.raycaster.far = range * 0.92;
+      const worldHits = this.raycaster.intersectObjects(this.mapBuilder?.worldMeshes || [], false);
+      if (worldHits.length > 0) {
+        const wh = worldHits[0];
+        const normal = wh.face
+          ? wh.face.normal.clone().transformDirection(wh.object.matrixWorld)
+          : dir.clone().negate();
+        const surface = wh.object.userData?.surface || 'metal';
+        this.effects.spawnImpactParticles(wh.point, normal, surface === 'wood' ? 'wood' : 'metal');
+        this.audio.playKnifeHit?.({ isWorld: true, worldPos: wh.point });
       }
       return;
     }
 
-    const bot = this.bots.getBotById(entityId);
-    if (bot && bot.alive && (bot.team !== this.player.team || allowFriendly)) {
-      // Check backstab angle!
-      const botFwd = new THREE.Vector3(-Math.sin(bot.yaw), 0, -Math.cos(bot.yaw));
-      const isBackstab = isHeavy && botFwd.dot(dir) > 0.55;
-      const finalDmg = isBackstab ? weaponDef.backstabDamage : dmg;
-      this._applyPlayerHitOnBot(
-        bot,
-        weaponDef,
-        {
-          hpDamage: finalDmg,
-          armorDamage: 0,
-          isHeadshot: false,
-          dinkedHelmet: false,
-        },
-        hit.point,
-        false,
-        false
+    const { candidate, hitPoint } = sweepHit;
+    const hitVec = new THREE.Vector3(hitPoint.x, hitPoint.y, hitPoint.z);
+    const isBackstab =
+      isHeavy &&
+      computeBackstabCheck(this.playerCtrl.position, candidate.pos, candidate.yaw, dir, 0.25);
+    const finalDmg = isBackstab ? weaponDef.backstabDamage : dmg;
+
+    if (candidate.kind === 'peer') {
+      const peer = candidate.ref;
+      this.lan.sendHit(peer.id, 'knife', finalDmg, 0, false, { isBackstab });
+      this.damageTracker?.recordDealt({
+        targetId: peer.id,
+        targetName: peer.name,
+        damage: finalDmg,
+        isHeadshot: false,
+        killed: false,
+      });
+      this.effects.spawnImpactParticles(
+        hitVec,
+        dir.clone().negate(),
+        isBackstab ? 'headshot' : 'blood'
       );
+      this.hud.triggerHitMarker(isBackstab, isBackstab);
+      this.audio.playKnifeHit?.({ isHeavy, isBackstab });
+      return;
     }
+
+    if (candidate.kind === 'remoteBot') {
+      const rBot = candidate.ref;
+      this.lan.sendBotHit({
+        botId: rBot.id,
+        weaponId: 'knife',
+        damage: finalDmg,
+        armorDamage: 0,
+        isHeadshot: false,
+        isWallbang: false,
+        isNoScope: false,
+        isBackstab,
+        hitPoint,
+        attackerPos: {
+          x: this.playerCtrl.position.x,
+          y: this.playerCtrl.position.y,
+          z: this.playerCtrl.position.z,
+        },
+      });
+      this.damageTracker?.recordDealt({
+        targetId: rBot.id,
+        targetName: rBot.name,
+        damage: finalDmg,
+        isHeadshot: false,
+        killed: finalDmg >= (rBot.hp || 100),
+      });
+      this.effects.spawnImpactParticles(
+        hitVec,
+        dir.clone().negate(),
+        isBackstab ? 'headshot' : 'blood'
+      );
+      this.hud.triggerHitMarker(isBackstab, isBackstab);
+      this.audio.playKnifeHit?.({ isHeavy, isBackstab });
+      return;
+    }
+
+    const bot = candidate.ref;
+    this._applyPlayerHitOnBot(
+      bot,
+      weaponDef,
+      {
+        hpDamage: finalDmg,
+        armorDamage: 0,
+        isHeadshot: false,
+        dinkedHelmet: false,
+        isBackstab,
+      },
+      hitVec,
+      false,
+      false
+    );
+    this.audio.playKnifeHit?.({ isHeavy, isBackstab });
   }
 
   /**
@@ -2812,11 +2978,17 @@ export class CSGame {
         ? firstWorldHit.face.normal.clone().transformDirection(firstWorldHit.object.matrixWorld)
         : dir.clone().negate();
       this.effects.spawnBulletHole(firstWorldHit.point, normal);
+      const surface = firstWorldHit.object.userData?.surface;
+      const matKind = firstWorldHit.object.userData?.materialKind || '';
       const kind =
-        firstWorldHit.object.userData?.materialKind?.includes('wood') ||
-        firstWorldHit.object.userData?.materialKind === 'crate'
+        surface ||
+        (matKind.includes('wood') || matKind === 'crate'
           ? 'wood'
-          : 'spark';
+          : matKind.startsWith('container_') || matKind.includes('metal')
+            ? 'metal'
+            : matKind.includes('sand')
+              ? 'sand'
+              : 'spark');
       this.effects.spawnImpactParticles(firstWorldHit.point, normal, kind);
       tracerEnd = firstWorldHit.point.clone();
     }
@@ -2883,6 +3055,13 @@ export class CSGame {
             wallbangMultiplier: wbMult,
           });
           this.lan.sendHit(peer.id, weaponDef.id, dmg.hpDamage, dmg.armorDamage, dmg.isHeadshot);
+          this.damageTracker?.recordDealt({
+            targetId: peer.id,
+            targetName: peer.name,
+            damage: dmg.hpDamage,
+            isHeadshot: dmg.isHeadshot,
+            killed: false,
+          });
           this.effects.spawnImpactParticles(
             eh.point,
             dir.clone().negate(),
@@ -2932,6 +3111,13 @@ export class CSGame {
               z: this.playerCtrl.position.z,
             },
           });
+          this.damageTracker?.recordDealt({
+            targetId: rBot.id,
+            targetName: rBot.name,
+            damage: dmg.hpDamage,
+            isHeadshot: dmg.isHeadshot,
+            killed: dmg.hpDamage >= (rBot.hp || 100),
+          });
           this.effects.spawnImpactParticles(
             eh.point,
             dir.clone().negate(),
@@ -2961,7 +3147,18 @@ export class CSGame {
           wallbangMultiplier: wbMult,
         });
         const isNoScope = Boolean(weaponDef.hasScope && !wasScoped);
-        this._applyPlayerHitOnBot(bot, weaponDef, dmg, eh.point, isWallbang, isNoScope);
+        const isThroughSmoke =
+          this.effects?.smokes?.length > 0 &&
+          !hasLineOfSight(eye, eh.point, [], this.effects.smokes);
+        const isFlashed = (this.effects?.flashAlpha || 0) > 0.35;
+        this._applyPlayerHitOnBot(
+          bot,
+          weaponDef,
+          { ...dmg, isThroughSmoke, isFlashed },
+          eh.point,
+          isWallbang,
+          isNoScope
+        );
         tracerEnd = eh.point.clone();
         break;
       }
@@ -3078,8 +3275,16 @@ export class CSGame {
   }
 
   _applyPlayerHitOnBot(bot, weaponDef, dmg, hitPoint, isWallbang, isNoScope) {
-    this.player.damageDealt += Math.min(bot.hp, dmg.hpDamage);
+    const appliedDmg = Math.min(bot.hp, dmg.hpDamage);
+    this.player.damageDealt += appliedDmg;
     const killed = bot.applyDamage(dmg.hpDamage, dmg.armorDamage);
+    this.damageTracker?.recordDealt({
+      targetId: bot.id,
+      targetName: bot.name,
+      damage: appliedDmg,
+      isHeadshot: dmg.isHeadshot,
+      killed,
+    });
 
     // Instant retaliation & squadmate aggro even on suppressed weapons (Spectre-9S, Phantom-4S) and knife!
     const attackerPos = this.playerCtrl?.position;
@@ -3111,12 +3316,21 @@ export class CSGame {
         isHeadshot: dmg.isHeadshot,
         isWallbang,
         isNoScope,
+        isThroughSmoke: Boolean(dmg.isThroughSmoke),
+        isFlashed: Boolean(dmg.isFlashed),
+        isBackstab: Boolean(dmg.isBackstab),
       });
     }
   }
 
   _handleBotShoot(bot, weaponDef, eye, dir) {
     this.audio.playWeaponFire(weaponDef.soundProfile, eye);
+    if (bot && bot.team !== this.player.team) {
+      this.radarIntel?.recordGunshot(bot.id, bot.position || eye, performance.now() / 1000, {
+        suppressed: Boolean(weaponDef?.suppressed),
+        team: bot.team,
+      });
+    }
     this.raycaster.set(eye, dir);
     this.raycaster.far = weaponDef.range || 140;
 
@@ -3309,8 +3523,19 @@ export class CSGame {
     if (!this.player.alive) {
       return;
     }
+    const prevHp = this.player.hp;
     this.player.armor = Math.max(0, this.player.armor - armorDamage);
     this.player.hp = Math.max(0, this.player.hp - hpDamage);
+    const actualTaken = Math.min(prevHp, hpDamage);
+    const weaponName = WEAPONS[meta.weaponId]?.name || '';
+    this.damageTracker?.recordTaken({
+      attackerId: meta.attacker?.id || meta.attackerName || 'env',
+      attackerName: meta.attackerName || meta.attacker?.name || 'Enemy',
+      damage: actualTaken,
+      isHeadshot: Boolean(meta.isHeadshot),
+      weaponName,
+      killedLocal: this.player.hp <= 0,
+    });
 
     // Directional red indicator relative to player facing yaw!
     let arcAngle = 0;
@@ -3370,7 +3595,22 @@ export class CSGame {
         isHeadshot: meta.isHeadshot,
         isWallbang: false,
         isNoScope: false,
+        isBackstab: Boolean(meta.isBackstab),
       });
+
+      // Show crisp tactical damage breakdown & brief killer-highlight camera pan
+      const breakdown = this.damageTracker?.getBreakdown(meta.attacker?.id || meta.attackerName);
+      if (breakdown) {
+        this.hud?.showDamageSummary?.(breakdown);
+      }
+      if (meta.attackerPos) {
+        this._killerCamPos = new THREE.Vector3(
+          meta.attackerPos.x || 0,
+          (meta.attackerPos.y || 0) + 1.45,
+          meta.attackerPos.z || 0
+        );
+        this._killerCamTimer = 1.4;
+      }
 
       if (this.selectedMode === GAME_MODE.DEATHMATCH || this.selectedMode === GAME_MODE.ARMS_RACE) {
         this.player.respawnTimer = 2.6;
@@ -3385,8 +3625,12 @@ export class CSGame {
     isHeadshot,
     isWallbang,
     isNoScope,
+    isThroughSmoke = false,
+    isFlashed = false,
+    isBackstab = false,
     fromRemote = false,
   }) {
+    this.radarIntel?.clearEntity(victim?.id);
     victim.deaths = (victim.deaths || 0) + 1;
     if (killer && killer.id !== victim.id) {
       killer.kills = (killer.kills || 0) + 1;
@@ -3474,6 +3718,9 @@ export class CSGame {
       isHeadshot,
       isWallbang,
       isNoScope,
+      isThroughSmoke,
+      isFlashed,
+      isBackstab,
       involvesPlayer:
         killer?.id === 'player' ||
         victim.id === 'player' ||
@@ -4815,7 +5062,44 @@ export class CSGame {
         }
       }
 
-      this.viewmodel.update(dt, this.weapons, this.lastMoveSpeedRatio, !this.playerCtrl.isGrounded);
+      // Dynamic Talon Blade backstab-ready stance detection (flips grip when behind enemy in stab range!)
+      if (active?.id === 'knife') {
+        const allowFriendly = Boolean(this.isLanMatch && this.lanSettings?.friendlyFire);
+        const candidates = CSGame.prototype._collectMeleeCandidates.call(this, allowFriendly);
+        const readyHit = resolveMeleeSweepCandidate(
+          this.playerCtrl.getEyePosition(),
+          this.playerCtrl.getForwardDirection(),
+          candidates,
+          {
+            range: active.def?.altRange || 2.65,
+            halfAngleRad: 0.36,
+            bodyRadius: 0.46,
+            boxes: this.mapBuilder?.colliders || [],
+          }
+        );
+        this.weapons.knifeBackstabReady = Boolean(
+          readyHit &&
+          computeBackstabCheck(
+            this.playerCtrl.position,
+            readyHit.candidate.pos,
+            readyHit.candidate.yaw,
+            this.playerCtrl.getForwardDirection(),
+            0.25
+          )
+        );
+      } else {
+        this.weapons.knifeBackstabReady = false;
+      }
+
+      const strafeInput =
+        (this.playerCtrl.keys?.right ? 1 : 0) - (this.playerCtrl.keys?.left ? 1 : 0);
+      this.viewmodel.update(
+        dt,
+        this.weapons,
+        this.lastMoveSpeedRatio,
+        !this.playerCtrl.isGrounded,
+        strafeInput
+      );
 
       // Auto-pickup dropped C4 if Striker (T) walks over it
       if (
@@ -4915,6 +5199,9 @@ export class CSGame {
           this.player.hp = 100;
           this.player.armor = 100;
           this.player.hasHelmet = true;
+          this._killerCamPos = null;
+          this._killerCamTimer = 0;
+          this.hud?.hideDamageSummary?.();
           const list = this.mapBuilder.currentMap.spawns[this.player.team];
           this.playerCtrl.spawnAt(list[Math.floor(Math.random() * list.length)]);
           if (this.selectedMode === GAME_MODE.ARMS_RACE) {
@@ -4929,6 +5216,9 @@ export class CSGame {
             this.weapons.prepareNewRound(this.player.team, false);
           }
         }
+      } else if (this._killerCamTimer > 0 && this._killerCamPos) {
+        this._killerCamTimer = Math.max(0, this._killerCamTimer - dt);
+        this.camera.lookAt(this._killerCamPos);
       } else {
         const targets = CSGame.prototype._getSpectateTargets.call(this);
         if (targets.length > 0) {
@@ -5101,12 +5391,53 @@ export class CSGame {
       }
     }
 
-    // 7. Broadcast HUD & Scoreboard Refresh
-    CSGame.prototype._updateScoreboard.call(this);
+    // 7. Update Tactical Radar Spotting Intel (LOS + smoke + unsuppressed gunshots — zero AFK/wall leaks!)
     const hudBots =
       this.isLanMatch && this.lan?.remoteBots?.size > 0
         ? [...this.bots.bots, ...this.lan.remoteBots.values()]
         : this.bots.bots;
+
+    const nowSec = nowMs * 0.001;
+    const alliesForRadar = [];
+    const enemiesForRadar = [];
+    const seenRadarIds = new Set();
+    const pushRadarActor = (actor) => {
+      if (
+        !actor ||
+        !actor.id ||
+        !actor.alive ||
+        actor.team === TEAM.SPECTATOR ||
+        seenRadarIds.has(actor.id)
+      ) {
+        return;
+      }
+      seenRadarIds.add(actor.id);
+      if (this.player.team !== TEAM.SPECTATOR && actor.team === this.player.team) {
+        alliesForRadar.push(actor);
+      } else {
+        enemiesForRadar.push(actor);
+      }
+    };
+    for (const b of hudBots) {
+      pushRadarActor(b);
+    }
+    for (const p of this.lan?.peers?.values?.() || []) {
+      pushRadarActor(p);
+    }
+    this.radarIntel?.update({
+      nowSec,
+      localTeam: this.player.team,
+      localAlive: Boolean(this.player.alive && !this.isSpectator),
+      localEye: this.playerCtrl.getEyePosition?.(),
+      allies: alliesForRadar,
+      enemies: enemiesForRadar,
+      mapBoxes: this.mapBuilder?.colliders || [],
+      smokes: this.effects?.smokes || [],
+    });
+    const radarContacts = this.radarIntel ? this.radarIntel.getContacts(nowSec) : [];
+
+    // Broadcast HUD & Scoreboard Refresh
+    CSGame.prototype._updateScoreboard.call(this);
     this.hud.update(dt, {
       match: this.match,
       player: this.player,
@@ -5115,6 +5446,8 @@ export class CSGame {
       bomb: this.bomb,
       bots: hudBots,
       peers: this.lan.peers,
+      remoteBots: this.lan.remoteBots,
+      radarContacts,
       mapBuilder: this.mapBuilder,
       effects: this.effects,
       settings: this.settings,

@@ -145,7 +145,24 @@ export class ViewmodelRenderer {
     this.molotovFlameGroup = null;
     this.pumpForendMesh = null;
     this.pumpBaseZ = -0.37;
+    this.knifeBladePivot = null;
+    this.knifeSlashTrail = null;
+    this.leftHanded = false;
     this.animParts = createAnimPartsState();
+
+    // 2nd-order spring-damper inertia, strafe banking, landing thud & backstab ready blend
+    this._wasAirborne = false;
+    this._landDipY = 0;
+    this._landDipVel = 0;
+    this._strafeRoll = 0;
+    this._airFloatY = 0;
+    this._backstabBlend = 0;
+    this._recoilSpringZ = 0;
+    this._recoilSpringZVel = 0;
+    this._recoilSpringPitch = 0;
+    this._recoilSpringPitchVel = 0;
+    this._prevVisualKick = 0;
+    this._heatSmokeCooldown = 0;
 
     // Shared procedural texture cache (persists across weapon switches)
     this.texCache = new Map();
@@ -1321,6 +1338,13 @@ export class ViewmodelRenderer {
     };
   }
 
+  setLeftHanded(leftHanded) {
+    this.leftHanded = Boolean(leftHanded);
+    if (this.root) {
+      this.root.scale.x = this.leftHanded ? -1 : 1;
+    }
+  }
+
   _clearWeaponGroup() {
     while (this.weaponGroup.children.length > 0) {
       const ch = this.weaponGroup.children[0];
@@ -1343,6 +1367,8 @@ export class ViewmodelRenderer {
     this.c4LedMat = null;
     this.molotovFlameGroup = null;
     this.pumpForendMesh = null;
+    this.knifeBladePivot = null;
+    this.knifeSlashTrail = null;
     this.animParts = createAnimPartsState();
   }
 
@@ -2500,19 +2526,28 @@ export class ViewmodelRenderer {
   }
 
   _buildWeaponModel(weaponId, g, m) {
-    // 1. TALON BLADE (Sculpted curved claw blade + ergonomic scalloped grip + finger ring)
+    // 1. TALON BLADE (Sculpted curved claw blade + ergonomic scalloped grip + finger ring + slash arc)
     if (weaponId === 'knife') {
       this._addHands(g, m, 'knife');
+
+      // Group ring + handle + blade around the finger-ring pivot so F-key inspect twirls authentically!
+      const bladePivot = new THREE.Group();
+      bladePivot.position.set(0, -0.032, 0.064);
+      const bladeLocal = new THREE.Group();
+      bladeLocal.position.set(0, 0.032, -0.064);
+      bladePivot.add(bladeLocal);
+      g.add(bladePivot);
+      this.knifeBladePivot = bladePivot;
 
       // Precision beveled finger ring & machined pommel ferrule
       const ring = new THREE.Mesh(new THREE.TorusGeometry(0.023, 0.0056, 12, 24), m.accent);
       ring.position.set(0, -0.032, 0.064);
       ring.rotation.y = Math.PI / 2;
-      g.add(ring);
+      bladeLocal.add(ring);
 
       // Sculpted ergonomic curved Talon Blade grip with finger scallops
       this._addSideProfile(
-        g,
+        bladeLocal,
         [
           [0.044, -0.042],
           [0.012, -0.04],
@@ -2538,7 +2573,7 @@ export class ViewmodelRenderer {
       bladeShape.closePath();
 
       this._addSideProfile(
-        g,
+        bladeLocal,
         bladeShape,
         0.0085,
         this.skin.id === 'standard' ? m.chrome : m.primary,
@@ -2550,13 +2585,30 @@ export class ViewmodelRenderer {
       );
 
       // Anodized fuller groove ridge along blade spine
-      const fuller = this._addSideProfile(g, bladeShape, 0.0102, m.accent, {
+      const fuller = this._addSideProfile(bladeLocal, bladeShape, 0.0102, m.accent, {
         bevel: 0.0014,
         bevelSegments: 1,
         uvScaleU: 4.5,
       });
       fuller.scale.set(1.0, 0.72, 0.74);
       fuller.position.set(0, 0.006, -0.022);
+
+      // Translucent metallic curved slash motion-arc ribbon (flares visibly during LMB/RMB swings)
+      const trailGeo = new THREE.RingGeometry(0.11, 0.185, 22, 1, -0.45, Math.PI * 0.72);
+      const trailMat = new THREE.MeshBasicMaterial({
+        color: 0xe6f4ff,
+        transparent: true,
+        opacity: 0,
+        side: THREE.DoubleSide,
+        blending: THREE.AdditiveBlending,
+        depthWrite: false,
+      });
+      const trailMesh = new THREE.Mesh(trailGeo, trailMat);
+      trailMesh.position.set(-0.05, 0.06, -0.16);
+      trailMesh.rotation.set(0.35, -0.5, 0.1);
+      trailMesh.visible = false;
+      g.add(trailMesh);
+      this.knifeSlashTrail = trailMesh;
 
       // Dynamic iconic diagonal framing showing finger ring, carbon handle & curved claw blade
       g.position.set(0.17, -0.155, -0.35);
@@ -2905,6 +2957,30 @@ export class ViewmodelRenderer {
         m.accent,
         { bevel: 0.0025 }
       );
+      // Visible top brass cartridge seated in pistol magazine feed lips during reloads!
+      const brassRoundMat = new THREE.MeshStandardMaterial({
+        color: 0xe8b948,
+        metalness: 0.82,
+        roughness: 0.22,
+        envMapIntensity: 1.4,
+      });
+      const topRound = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.0052, 0.0052, 0.026, 8),
+        brassRoundMat
+      );
+      topRound.rotation.x = Math.PI / 2;
+      topRound.position.set(0, -0.024, -0.002);
+      magGroup.add(topRound);
+
+      // Polished match-grade stainless barrel & chamber hood (visibly exposed when slide locks open on empty!)
+      const innerBarrel = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.0082, 0.0086, slideLen * 0.88, 12),
+        m.chrome
+      );
+      innerBarrel.rotation.x = Math.PI / 2;
+      innerBarrel.position.set(0, 0.032, -0.112);
+      g.add(innerBarrel);
+
       g.add(magGroup);
       this._registerAnimPart('mag', magGroup);
 
@@ -4574,6 +4650,12 @@ export class ViewmodelRenderer {
     if (a.shellInHand) {
       a.shellInHand.visible = false;
     }
+    if (this.knifeBladePivot) {
+      this.knifeBladePivot.rotation.set(0, 0, 0);
+    }
+    if (this.knifeSlashTrail) {
+      this.knifeSlashTrail.visible = false;
+    }
   }
 
   /**
@@ -4952,15 +5034,17 @@ export class ViewmodelRenderer {
     }
   }
 
-  update(dt, weaponSystem, moveSpeedRatio, isAirborne) {
+  update(dt, weaponSystem, moveSpeedRatio, isAirborne, strafeInput = 0) {
     const active = weaponSystem?.getActiveWeapon?.();
     if (active) {
       this.setWeapon(active.id);
     }
 
+    const safeDt = Math.max(0.0001, Math.min(0.05, Number.isFinite(dt) ? dt : 0.016));
+
     // Hide viewmodel completely while zoomed in sniper scope
     this.root.visible = (weaponSystem?.zoomLevel || 0) === 0;
-    this.idlePhase += dt;
+    this.idlePhase += safeDt;
 
     // Reset articulated sub-parts to exact rest poses each frame before applying active animation
     this._resetAnimPartsToRest();
@@ -5041,18 +5125,55 @@ export class ViewmodelRenderer {
     const bobY = Math.abs(Math.sin(this.walkPhase)) * bobAmp * -1.3;
     const breathY = Math.sin(this.idlePhase * 1.9) * 0.0028;
 
-    // Smooth sway recovery
-    this.swayX *= Math.exp(-10 * dt);
-    this.swayY *= Math.exp(-10 * dt);
+    // Smooth sway recovery + strafe banking + airborne float & landing thud dip
+    this.swayX *= Math.exp(-10 * safeDt);
+    this.swayY *= Math.exp(-10 * safeDt);
 
-    // Equip raise
-    const equipDrop =
-      weaponSystem?.equipTimer > 0 && weaponSystem?.equipDuration > 0
-        ? (weaponSystem.equipTimer / weaponSystem.equipDuration) * -0.28
-        : 0;
+    const targetStrafeRoll = -Math.max(-1, Math.min(1, Number(strafeInput) || 0)) * 0.055;
+    this._strafeRoll += (targetStrafeRoll - this._strafeRoll) * Math.min(1, safeDt * 12);
 
-    // Compose root offsets across reload, bolt-action/pump cycle, recoil blowback, and inspect
+    if (this._wasAirborne && !isAirborne) {
+      // Touchdown landing thud spring impulse (feels great on jumps & bunny hops!)
+      this._landDipVel = -0.62;
+    }
+    this._wasAirborne = Boolean(isAirborne);
+
+    // Damped spring integration for landing dip (omega = 22, zeta = 0.72)
+    const landAccel = -484 * this._landDipY - 31.6 * this._landDipVel;
+    this._landDipVel += landAccel * safeDt;
+    this._landDipY = Math.max(-0.065, Math.min(0.03, this._landDipY + this._landDipVel * safeDt));
+
+    const targetAirFloat = isAirborne ? -0.022 : 0;
+    this._airFloatY += (targetAirFloat - this._airFloatY) * Math.min(1, safeDt * 9);
+
+    // Signature per-class equip / draw flourish
     const rootPose = { x: 0, y: 0, z: 0, pitch: 0, yaw: 0, roll: 0 };
+    const isKnife = active?.id === 'knife';
+    const isPistol = ['usps', 'glock', 'p250', 'deagle'].includes(active?.id);
+
+    let equipDrop = 0;
+    if (weaponSystem?.equipTimer > 0 && weaponSystem?.equipDuration > 0) {
+      const equipRem = clamp01(weaponSystem.equipTimer / weaponSystem.equipDuration);
+      const easeOut = 1 - Math.pow(1 - equipRem, 2.2);
+      equipDrop = easeOut * -0.26;
+      if (isKnife) {
+        // Talon Blade wrist-flick draw whip + ring flourish
+        rootPose.roll += easeOut * 0.85;
+        rootPose.yaw -= easeOut * 0.48;
+        if (this.knifeBladePivot) {
+          this.knifeBladePivot.rotation.x += easeOut * Math.PI * 1.75;
+        }
+      } else if (isPistol) {
+        // Snappy pistol upward wrist snap
+        rootPose.pitch -= easeOut * 0.58;
+        rootPose.roll -= easeOut * 0.24;
+      } else {
+        // Rifle/SMG/sniper diagonal shoulder sweep
+        rootPose.pitch -= easeOut * 0.32;
+        rootPose.roll += easeOut * 0.34;
+        rootPose.x += easeOut * 0.06;
+      }
+    }
 
     const isReloading =
       Boolean(weaponSystem?.isReloading) &&
@@ -5081,36 +5202,163 @@ export class ViewmodelRenderer {
       }
     }
 
-    // Recoil kickback + snappy semi/auto slide & bolt carrier blowback
-    const kick = weaponSystem?.visualKick || 0;
-    const isKnife = active?.id === 'knife';
-    const kickZ = isKnife ? -kick * 0.24 : kick * 0.105;
-    const kickPitch = isKnife ? -kick * 0.55 : kick * 0.155;
+    // Grenade pin-pull choreography
+    if (
+      !isReloading &&
+      weaponSystem?.grenadePinTimer > 0 &&
+      weaponSystem?.grenadePinDuration > 0 &&
+      this.animParts.leftHand &&
+      this.animParts.leftHandRestPos
+    ) {
+      const pinP = clamp01(1 - weaponSystem.grenadePinTimer / weaponSystem.grenadePinDuration);
+      const pull = Math.sin(pinP * Math.PI);
+      this.animParts.leftHand.position.set(
+        this.animParts.leftHandRestPos.x - 0.08 * pull,
+        this.animParts.leftHandRestPos.y + 0.04 * pull,
+        this.animParts.leftHandRestPos.z + 0.05 * pull
+      );
+      rootPose.pitch += 0.18 * pull;
+      rootPose.z += 0.05 * pull;
+    }
 
-    if (!isReloading && !isCyclingBolt && kick > 0.005) {
-      const blowback = Math.sin(Math.min(1, kick * 2.4) * Math.PI);
-      if (this.animParts.slide && this.animParts.slideRestPos) {
-        this.animParts.slide.position.z = this.animParts.slideRestPos.z + 0.044 * blowback;
-      } else if (
-        this.animParts.bolt &&
-        this.animParts.boltRestPos &&
-        this.animParts.reloadStyle === 'rifle'
-      ) {
-        this.animParts.bolt.position.z = this.animParts.boltRestPos.z + 0.052 * blowback;
+    // 2nd-order damped spring recoil kickback (crisp mechanical snap + settle!)
+    const kick = weaponSystem?.visualKick || 0;
+    const kickDelta = Math.max(0, kick - this._prevVisualKick);
+    this._prevVisualKick = kick;
+    if (!isKnife && kickDelta > 0.01) {
+      this._recoilSpringZVel += kickDelta * 1.85;
+      this._recoilSpringPitchVel += kickDelta * 2.4;
+    }
+    const springK = 310;
+    const springD = 26;
+    this._recoilSpringZVel +=
+      (-springK * this._recoilSpringZ - springD * this._recoilSpringZVel) * safeDt;
+    this._recoilSpringZ = Math.max(
+      -0.02,
+      Math.min(0.14, this._recoilSpringZ + this._recoilSpringZVel * safeDt)
+    );
+    this._recoilSpringPitchVel +=
+      (-springK * this._recoilSpringPitch - springD * this._recoilSpringPitchVel) * safeDt;
+    this._recoilSpringPitch = Math.max(
+      -0.06,
+      Math.min(0.24, this._recoilSpringPitch + this._recoilSpringPitchVel * safeDt)
+    );
+
+    const kickZ = isKnife ? 0 : kick * 0.068 + this._recoilSpringZ * 0.55;
+    const kickPitch = isKnife ? 0 : kick * 0.095 + this._recoilSpringPitch * 0.6;
+
+    // Talon Blade full melee choreography (alternating LMB forehand/backhand slashes, RMB lunge stab,
+    // glowing curved slash arc ribbon, AND dynamic inverted backstab-ready stance!)
+    if (isKnife) {
+      const targetBackstab =
+        Boolean(weaponSystem?.knifeBackstabReady) && !(weaponSystem?.knifeSwingTimer > 0) ? 1 : 0;
+      this._backstabBlend += (targetBackstab - this._backstabBlend) * Math.min(1, safeDt * 14);
+      if (this._backstabBlend > 0.005) {
+        // Inverted menacing ready-to-backstab raised grip!
+        rootPose.y += 0.048 * this._backstabBlend;
+        rootPose.x -= 0.032 * this._backstabBlend;
+        rootPose.pitch += 0.42 * this._backstabBlend;
+        rootPose.roll -= 1.05 * this._backstabBlend;
+        rootPose.yaw -= 0.28 * this._backstabBlend;
+      }
+
+      const swingP = weaponSystem?.knifeSwingProgress || 0;
+      const swingType = weaponSystem?.knifeAttackType;
+      if (swingType && swingP > 0) {
+        if (swingType === 'stab') {
+          // Heavy RMB stab: quick pull-back wind-up -> explosive twisting forward lunge!
+          const windup = pulse(swingP, 0.0, 0.16, 0.28);
+          const thrust = pulse(swingP, 0.18, 0.38, 0.92);
+          rootPose.z += 0.09 * windup - 0.34 * thrust;
+          rootPose.x += 0.04 * windup - 0.14 * thrust;
+          rootPose.y += 0.035 * windup - 0.03 * thrust;
+          rootPose.pitch += 0.25 * windup - 0.52 * thrust;
+          rootPose.roll -= 0.85 * thrust;
+          rootPose.yaw += 0.32 * thrust;
+          if (this.knifeSlashTrail) {
+            const flare = pulse(swingP, 0.22, 0.36, 0.58);
+            this.knifeSlashTrail.visible = flare > 0.02;
+            this.knifeSlashTrail.material.opacity = flare * 0.55;
+            this.knifeSlashTrail.rotation.set(0.15, -0.35, -0.95);
+            this.knifeSlashTrail.scale.setScalar(0.85 + flare * 0.35);
+          }
+        } else {
+          // Alternating LMB forehand (slash_left) & backhand (slash_right) wide horizontal cleave!
+          const dirSign = swingType === 'slash_left' ? 1 : -1;
+          const arc = smoothstep(0.05, 0.58, swingP);
+          const recover = smoothstep(0.6, 1.0, swingP);
+          const sweep = (arc * 2 - 1) * (1 - recover) * dirSign;
+          const lunge = pulse(swingP, 0.08, 0.34, 0.85);
+          rootPose.x += -0.18 * sweep - 0.05 * lunge;
+          rootPose.y += -0.04 * lunge + 0.03 * Math.abs(sweep);
+          rootPose.z += -0.22 * lunge;
+          rootPose.yaw += 0.78 * sweep;
+          rootPose.roll += -0.92 * dirSign * lunge;
+          rootPose.pitch -= 0.24 * lunge;
+          if (this.knifeSlashTrail) {
+            const flare = pulse(swingP, 0.14, 0.34, 0.62);
+            this.knifeSlashTrail.visible = flare > 0.02;
+            this.knifeSlashTrail.material.opacity = flare * 0.48;
+            this.knifeSlashTrail.rotation.set(0.35, -0.45, dirSign > 0 ? 0.25 : 2.6);
+            this.knifeSlashTrail.scale.setScalar(0.95 + flare * 0.25);
+          }
+        }
       }
     }
 
-    // Iconic Inspect Animation (F key): Talon Blade finger spin or sculpted rifle showcase tilt
+    // Empty Pistol Slide-Lock (exposes gleaming stainless barrel/chamber!) OR live blowback recoil
+    const emptySlideLock = Boolean(weaponSystem?.isEmptySlideLock?.());
+    if (!isReloading && !isCyclingBolt) {
+      if (emptySlideLock && this.animParts.slide && this.animParts.slideRestPos) {
+        this.animParts.slide.position.z = this.animParts.slideRestPos.z + 0.046;
+      } else if (kick > 0.005) {
+        const blowback = Math.sin(Math.min(1, kick * 2.4) * Math.PI);
+        if (this.animParts.slide && this.animParts.slideRestPos) {
+          this.animParts.slide.position.z = this.animParts.slideRestPos.z + 0.044 * blowback;
+        } else if (
+          this.animParts.bolt &&
+          this.animParts.boltRestPos &&
+          this.animParts.reloadStyle === 'rifle'
+        ) {
+          this.animParts.bolt.position.z = this.animParts.boltRestPos.z + 0.052 * blowback;
+        }
+      }
+    }
+
+    // Sustained automatic barrel heat cooling smoke wisp
+    const barrelHeat = weaponSystem?.barrelHeat || 0;
+    if (this._heatSmokeCooldown > 0) {
+      this._heatSmokeCooldown -= safeDt;
+    }
+    if (
+      !isKnife &&
+      barrelHeat > 0.38 &&
+      this._heatSmokeCooldown <= 0 &&
+      this.smokePuffs.length < 10 &&
+      !weaponSystem?.triggerHeld
+    ) {
+      this._heatSmokeCooldown = 0.22;
+      this._spawnMuzzleSmoke(true);
+    }
+
+    // Iconic Inspect Animation (F key): True finger-ring pivot spin for Talon Blade or rifle showcase tilt
     if (
       weaponSystem?.inspectTimer > 0 &&
       weaponSystem?.inspectDuration > 0 &&
       !isReloading &&
-      !isCyclingBolt
+      !isCyclingBolt &&
+      !(weaponSystem?.knifeSwingTimer > 0)
     ) {
       const t = 1 - weaponSystem.inspectTimer / weaponSystem.inspectDuration;
       if (isKnife) {
-        rootPose.pitch += t * Math.PI * 4;
-        rootPose.roll += Math.sin(t * Math.PI) * 0.35;
+        const lift = Math.sin(t * Math.PI);
+        rootPose.y += lift * 0.035;
+        rootPose.roll += lift * 0.24;
+        if (this.knifeBladePivot) {
+          this.knifeBladePivot.rotation.x += t * Math.PI * 6;
+        } else {
+          rootPose.pitch += t * Math.PI * 4;
+        }
       } else {
         const wave = Math.sin(t * Math.PI);
         rootPose.yaw += wave * 0.72;
@@ -5120,13 +5368,13 @@ export class ViewmodelRenderer {
 
     this.root.position.set(
       bobX + this.swayX + rootPose.x,
-      bobY + breathY + this.swayY + equipDrop + rootPose.y,
+      bobY + breathY + this.swayY + equipDrop + this._landDipY + this._airFloatY + rootPose.y,
       kickZ + rootPose.z
     );
     this.root.rotation.set(
       kickPitch + rootPose.pitch,
       rootPose.yaw,
-      rootPose.roll - this.swayX * 2.2
+      rootPose.roll + this._strafeRoll - this.swayX * 2.2
     );
   }
 

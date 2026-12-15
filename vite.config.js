@@ -47,6 +47,7 @@ function lanDiscoveryPlugin() {
 }
 
 export default defineConfig({
+  base: './',
   root: '.',
   publicDir: 'assets',
   plugins: [lanDiscoveryPlugin()],
@@ -74,6 +75,14 @@ export default defineConfig({
       input: {
         main: resolve(rootDir, 'index.html'),
         classic: resolve(rootDir, 'classic.html'),
+      },
+      output: {
+        manualChunks(id) {
+          if (id.includes('node_modules/three')) {
+            return 'three-vendor';
+          }
+          return undefined;
+        },
       },
     },
   },

@@ -285,9 +285,9 @@ body {
 #radarCanvas {
   width: 174px;
   height: 174px;
-  border-radius: 10px;
-  border: 2px solid rgba(255, 255, 255, 0.22);
-  background: rgba(10, 14, 20, 0.85);
+  border-radius: 50%;
+  border: none;
+  background: transparent;
   box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
 }
 
@@ -3116,4 +3116,132 @@ body {
   .lobby-team-actions {
     grid-template-columns: 1fr;
   }
+}
+
+/* ==================== ARMORY 3D SHOWCASE, CROSSHAIR BUILDER & DAMAGE CARD ==================== */
+.armory-stage {
+  position: relative;
+  margin-bottom: 14px;
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: radial-gradient(circle at 50% 42%, rgba(44, 62, 88, 0.72), rgba(10, 15, 24, 0.94));
+}
+
+#armoryPreviewCanvas {
+  display: block;
+  width: 100%;
+  height: 204px;
+  cursor: grab;
+}
+
+#armoryPreviewCanvas:active {
+  cursor: grabbing;
+}
+
+.armory-stage-bar {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 7px 12px;
+  background: rgba(8, 12, 20, 0.78);
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.armory-stage-hint {
+  font-size: 11px;
+  letter-spacing: 0.6px;
+  text-transform: uppercase;
+  color: #94a3b8;
+}
+
+.crosshair-preview-row {
+  align-items: center;
+}
+
+#crosshairPreviewCanvas {
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  background: #0f172a;
+}
+
+.damage-summary-card {
+  position: absolute;
+  left: 50%;
+  bottom: 134px;
+  transform: translateX(-50%);
+  min-width: 310px;
+  max-width: 520px;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: rgba(9, 14, 22, 0.88);
+  border: 1px solid rgba(255, 140, 26, 0.42);
+  box-shadow: 0 8px 26px rgba(0, 0, 0, 0.55);
+  color: #e2e8f0;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 12px;
+  pointer-events: none;
+  z-index: 25;
+}
+
+.damage-summary-title {
+  font-size: 11px;
+  font-weight: 800;
+  letter-spacing: 1px;
+  color: #ff9f43;
+  margin-bottom: 6px;
+  text-transform: uppercase;
+}
+
+.damage-summary-row {
+  display: flex;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 2px 0;
+  border-top: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.damage-summary-row:first-of-type {
+  border-top: none;
+}
+
+.damage-dealt {
+  color: #4ade80;
+  font-weight: 700;
+}
+
+.damage-taken {
+  color: #f87171;
+  font-weight: 700;
+}
+
+.kf-badge {
+  display: inline-block;
+  padding: 1px 4px;
+  margin-left: 3px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.4px;
+  vertical-align: middle;
+}
+
+.kf-badge.wb {
+  background: rgba(245, 158, 11, 0.25);
+  color: #fbbf24;
+}
+
+.kf-badge.smoke {
+  background: rgba(148, 163, 184, 0.3);
+  color: #e2e8f0;
+}
+
+.kf-badge.flash {
+  background: rgba(254, 240, 138, 0.28);
+  color: #fef08a;
+}
+
+.kf-badge.knife {
+  background: rgba(239, 68, 68, 0.28);
+  color: #fca5a5;
 }

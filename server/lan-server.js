@@ -1630,6 +1630,7 @@ export function createLanServer({
       welcomePayload.replacedBotId = dedicatedJoinInfo.replacedBotId || null;
       welcomePayload.bots = engine.getBotsSnapshot();
       welcomePayload.matchState = engine.getMatchSnapshot();
+      welcomePayload.worldEffects = engine.getActiveWorldEffects?.() || null;
     }
 
     sendJSON(socket, welcomePayload);
@@ -2200,6 +2201,9 @@ export function createLanServer({
               broadcast({ ...msg, type: 'bomb_event', actorId: client.id }, clientId);
             }
           } else if (msg.type === 'grenade_throw') {
+            if (isDedicated && engine) {
+              engine.recordGrenadeThrow?.(msg);
+            }
             broadcast(
               { ...msg, type: 'grenade_throw', ownerId: client.id, ownerTeam: client.team },
               clientId
@@ -2217,6 +2221,8 @@ export function createLanServer({
                 isHeadshot: Boolean(msg.isHeadshot),
                 isWallbang: Boolean(msg.isWallbang),
                 isNoScope: Boolean(msg.isNoScope),
+                clientTimeMs: msg.clientTimeMs ?? null,
+                hitPoint: msg.hitPoint || null,
               });
               sendJSON(client.socket, {
                 type: 'bot_hit_ack',
@@ -2295,6 +2301,7 @@ export function createLanServer({
                 damage: msg.damage,
                 armorDamage: msg.armorDamage || 0,
                 isHeadshot: Boolean(msg.isHeadshot),
+                isBackstab: Boolean(msg.isBackstab),
               });
             }
           } else if (msg.type === 'chat') {

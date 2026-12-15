@@ -7,6 +7,7 @@
 import * as THREE from 'three';
 
 import { TEAM } from '../constants.js';
+import { SnapshotBuffer } from '../core/SnapshotBuffer.js';
 import { SoldierModel } from '../entities/SoldierModel.js';
 
 const DEFAULT_LAN_PORT = 8085;
@@ -738,6 +739,7 @@ export class LanClient {
         alive: !isSpec,
         isCrouching: false,
         _hasInitialPos: false,
+        interp: new SnapshotBuffer(),
         model,
       };
       this.peers.set(id, peer);
@@ -859,8 +861,16 @@ export class LanClient {
         headshots: botData.headshots || 0,
         mvps: botData.mvps || 0,
         money: botData.money ?? 800,
+        interp: new SnapshotBuffer(),
         model,
       };
+      rBot.interp.push(typeof performance !== 'undefined' ? performance.now() : Date.now(), {
+        x: pos.x,
+        y: pos.y,
+        z: pos.z,
+        yaw,
+        isCrouching: rBot.isCrouching,
+      });
       rBot.model.setDead(!rBot.alive);
       rBot.model.setHasBomb(rBot.hasBomb);
       this.remoteBots.set(id, rBot);
@@ -902,6 +912,15 @@ export class LanClient {
     }
     if (typeof botData.yaw === 'number') {
       rBot.targetYaw = botData.yaw;
+    }
+    if (rBot.interp) {
+      rBot.interp.push(typeof performance !== 'undefined' ? performance.now() : Date.now(), {
+        x: rBot.targetPos.x,
+        y: rBot.targetPos.y,
+        z: rBot.targetPos.z,
+        yaw: rBot.targetYaw,
+        isCrouching: Boolean(botData.isCrouching || botData.planting),
+      });
     }
     if (typeof botData.hp === 'number') {
       rBot.hp = botData.hp;
@@ -1045,6 +1064,7 @@ export class LanClient {
           aliveNow: msg.aliveNow !== false,
           matchState: msg.matchState || this.lobbyState?.matchState || null,
           bots: msg.bots || null,
+          worldEffects: msg.worldEffects || null,
         };
       }
       if (this.lobbyState) {
@@ -1213,6 +1233,14 @@ export class LanClient {
           peer.model.group.position.copy(peer.pos);
           peer._hasInitialPos = true;
         }
+        peer.interp?.push(typeof performance !== 'undefined' ? performance.now() : Date.now(), {
+          x: peer.targetPos.x,
+          y: peer.targetPos.y,
+          z: peer.targetPos.z,
+          yaw: Number.isFinite(msg.yaw) ? msg.yaw : peer.yaw,
+          pitch: Number.isFinite(msg.pitch) ? msg.pitch : peer.pitch,
+          isCrouching: Boolean(msg.isCrouching),
+        });
       }
       peer.yaw = msg.yaw || 0;
       peer.targetYaw = peer.yaw;
@@ -1355,15 +1383,27 @@ export class LanClient {
   }
 
   sendBotHit(data) {
-    this.send({ ...data, type: 'hit_bot' });
+    this.send({ ...data, clientTimeMs: Date.now(), type: 'hit_bot' });
   }
 
   sendBotHitAck(data) {
     this.send({ ...data, type: 'bot_hit_ack' });
   }
 
-  sendHit(targetId, weaponId, damage, armorDamage, isHeadshot) {
-    this.send({ type: 'hit_peer', targetId, weaponId, damage, armorDamage, isHeadshot });
+  sendHit(targetId, weaponId, damage, armorDamage, isHeadshot, extra = null) {
+    const payload = {
+      type: 'hit_peer',
+      targetId,
+      weaponId,
+      damage,
+      armorDamage,
+      isHeadshot,
+      clientTimeMs: Date.now(),
+    };
+    if (extra && typeof extra === 'object') {
+      Object.assign(payload, extra);
+    }
+    this.send(payload);
   }
 
   sendShoot(origin, end, weaponId) {
@@ -1427,49 +1467,79 @@ export class LanClient {
 
   update(dt, localState) {
     const lerpFactor = Math.min(1, dt * 16);
+    const nowMs = typeof performance !== 'undefined' ? performance.now() : Date.now();
 
-    // Interpolate remote peer positions smoothly
+    // Interpolate remote peer positions smoothly via ~80ms WAN snapshot buffer
     for (const p of this.peers.values()) {
       if (p.team === TEAM.SPECTATOR) {
         p.model.group.visible = false;
         continue;
       }
       p.model.group.visible = true;
-      const dist = p.pos.distanceTo(p.targetPos);
-      if (dist > 8) {
-        p.pos.copy(p.targetPos);
+      const prevX = p.pos.x;
+      const prevZ = p.pos.z;
+      const bufSpanMs =
+        p.interp?.samples?.length >= 2
+          ? p.interp.samples[p.interp.samples.length - 1].t - p.interp.samples[0].t
+          : 0;
+      const sampled = bufSpanMs >= 25 ? p.interp.sample(nowMs) : null;
+      if (sampled) {
+        p.pos.set(sampled.x, sampled.y, sampled.z);
+        p.yaw = sampled.yaw;
+        p.pitch = sampled.pitch;
       } else {
-        p.pos.lerp(p.targetPos, lerpFactor);
+        const dist = p.pos.distanceTo(p.targetPos);
+        if (dist > 8) {
+          p.pos.copy(p.targetPos);
+        } else {
+          p.pos.lerp(p.targetPos, lerpFactor);
+        }
       }
+      const movedDist = Math.hypot(p.pos.x - prevX, p.pos.z - prevZ);
+      const estSpeed = dt > 0.0001 && movedDist < 4 ? movedDist / dt : 0;
       p.model.group.position.copy(p.pos);
       p.model.group.rotation.y = p.yaw;
       p.model.update(dt, {
-        speed: dist > 0.05 && dist <= 8 ? dist * 8 : 0,
+        speed: estSpeed > 0.15 ? estSpeed : 0,
         aimPitch: p.pitch || 0,
         isCrouching: Boolean(p.isCrouching),
       });
     }
 
-    // Interpolate host-authoritative remote bot puppets smoothly
+    // Interpolate host-authoritative remote bot puppets smoothly via ~80ms snapshot buffer
     for (const b of this.remoteBots.values()) {
-      const dist = b.pos.distanceTo(b.targetPos);
-      if (dist > 8) {
-        b.pos.copy(b.targetPos);
+      const prevX = b.pos.x;
+      const prevZ = b.pos.z;
+      const bufSpanMs =
+        b.interp?.samples?.length >= 2
+          ? b.interp.samples[b.interp.samples.length - 1].t - b.interp.samples[0].t
+          : 0;
+      const sampled = bufSpanMs >= 25 ? b.interp.sample(nowMs) : null;
+      if (sampled) {
+        b.pos.set(sampled.x, sampled.y, sampled.z);
+        b.yaw = sampled.yaw;
       } else {
-        b.pos.lerp(b.targetPos, lerpFactor);
+        const dist = b.pos.distanceTo(b.targetPos);
+        if (dist > 8) {
+          b.pos.copy(b.targetPos);
+        } else {
+          b.pos.lerp(b.targetPos, lerpFactor);
+        }
+        let yawDiff = b.targetYaw - b.yaw;
+        while (yawDiff > Math.PI) {
+          yawDiff -= Math.PI * 2;
+        }
+        while (yawDiff < -Math.PI) {
+          yawDiff += Math.PI * 2;
+        }
+        b.yaw += yawDiff * lerpFactor;
       }
-      let yawDiff = b.targetYaw - b.yaw;
-      while (yawDiff > Math.PI) {
-        yawDiff -= Math.PI * 2;
-      }
-      while (yawDiff < -Math.PI) {
-        yawDiff += Math.PI * 2;
-      }
-      b.yaw += yawDiff * lerpFactor;
+      const movedDist = Math.hypot(b.pos.x - prevX, b.pos.z - prevZ);
+      const estSpeed = dt > 0.0001 && movedDist < 4 ? movedDist / dt : 0;
       b.model.group.position.copy(b.pos);
       b.model.group.rotation.y = b.yaw;
       b.model.update(dt, {
-        speed: b.alive && dist > 0.05 && dist <= 8 ? dist * 8 : 0,
+        speed: b.alive && estSpeed > 0.15 ? estSpeed : 0,
         isCrouching: Boolean(b.isCrouching),
         isBlinded: Boolean(b.isBlinded),
       });

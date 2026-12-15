@@ -19,6 +19,9 @@ import {
   WEAPON_SLOT,
 } from '../weapons/WeaponCatalog.js';
 
+import { ArmoryPreview3D } from './ArmoryPreview3D.js';
+import { renderCrosshair } from './CrosshairRenderer.js';
+import { renderTacticalRadar } from './TacticalRadar.js';
 import { BADGE_SVGS, getWeaponSvg } from './WeaponIcons.js';
 
 const MAP_LABELS = {
@@ -79,6 +82,10 @@ export class HUDManager {
     this._lobbyWanUrl = '';
     this._isLanMatch = false;
     this._isLanMatchHost = false;
+    this._activeMenuTab = 'play';
+    this._armoryPreview = null;
+    this._lastSettings = null;
+    this._softwareWebGL = Boolean(callbacks?.softwareWebGL);
 
     this.el = {};
     this._bindElements();
@@ -118,6 +125,10 @@ export class HUDManager {
       'ammoMag',
       'ammoReserve',
       'actionPrompt',
+      'damageSummaryCard',
+      'armoryPreviewCanvas',
+      'armoryWeaponSelect',
+      'crosshairPreviewCanvas',
       'progressWrap',
       'progressLabel',
       'progressFill',
@@ -689,10 +700,23 @@ export class HUDManager {
     bindSetting('setCrosshairStyle', 'crosshairStyle');
     bindSetting('setCrosshairColor', 'crosshairColor');
     bindSetting('setCrosshairSize', 'crosshairSize', (v) => Number(v));
+    bindSetting('setCrosshairGap', 'crosshairGap', (v) => Number(v));
+    bindSetting('setCrosshairThickness', 'crosshairThickness', (v) => Number(v));
+    bindSetting('setCrosshairOpacity', 'crosshairOpacity', (v) => Number(v) / 100);
+    bindSetting('setCrosshairDot', 'crosshairDot', (v) => v === 'on');
+    bindSetting('setCrosshairOutline', 'crosshairOutline', (v) => v === 'on');
+    bindSetting('setLeftHanded', 'leftHanded', (v) => v === 'left');
     bindSetting('setVoiceAnnouncer', 'voiceAnnouncer', (v) => v === 'on');
     bindSetting('setShowFps', 'showFps', (v) => v === 'on');
     bindSetting('setGraphicsQuality', 'graphicsQuality');
     bindSetting('setShadows', 'shadows', (v) => v === 'on');
+
+    this.el.armoryWeaponSelect?.addEventListener('change', () => {
+      const nextWeapon = this.el.armoryWeaponSelect.value;
+      if (nextWeapon && this._armoryPreview) {
+        this._armoryPreview.setWeapon(nextWeapon);
+      }
+    });
 
     // Populate Radio Menu choices
     if (this.el.radioMenu) {
@@ -711,6 +735,7 @@ export class HUDManager {
   }
 
   syncSettingsUI(settings) {
+    this._lastSettings = settings ? { ...settings } : null;
     const setVal = (id, val) => {
       const el = document.getElementById(id);
       if (el) {
@@ -723,10 +748,42 @@ export class HUDManager {
     setVal('setCrosshairStyle', settings.crosshairStyle);
     setVal('setCrosshairColor', settings.crosshairColor);
     setVal('setCrosshairSize', settings.crosshairSize);
+    setVal('setCrosshairGap', settings.crosshairGap ?? 4);
+    setVal('setCrosshairThickness', settings.crosshairThickness ?? 2);
+    setVal('setCrosshairOpacity', Math.round((settings.crosshairOpacity ?? 1) * 100));
+    setVal('setCrosshairDot', settings.crosshairDot ? 'on' : 'off');
+    setVal('setCrosshairOutline', settings.crosshairOutline === false ? 'off' : 'on');
+    setVal('setLeftHanded', settings.leftHanded ? 'left' : 'right');
     setVal('setVoiceAnnouncer', settings.voiceAnnouncer ? 'on' : 'off');
     setVal('setShowFps', settings.showFps ? 'on' : 'off');
     setVal('setGraphicsQuality', settings.graphicsQuality || 'ultra');
     setVal('setShadows', settings.shadows ? 'on' : 'off');
+    this.renderCrosshairPreview(settings);
+  }
+
+  renderCrosshairPreview(settings = this._lastSettings) {
+    const canvas = this.el.crosshairPreviewCanvas;
+    if (!canvas || !settings) {
+      return;
+    }
+    const ctx = canvas.getContext?.('2d');
+    if (!ctx) {
+      return;
+    }
+    renderCrosshair(ctx, canvas.width || 132, canvas.height || 78, settings, {
+      drawPreviewBg: true,
+    });
+  }
+
+  _ensureArmoryPreview() {
+    if (!this._armoryPreview && this.el.armoryPreviewCanvas) {
+      this._armoryPreview = new ArmoryPreview3D(this.el.armoryPreviewCanvas, {
+        softwareWebGL: this._softwareWebGL,
+      });
+      const initialWeapon = this.el.armoryWeaponSelect?.value || 'ak47';
+      this._armoryPreview.setWeapon(initialWeapon);
+    }
+    return this._armoryPreview;
   }
 
   renderArmory(career, activeSkinId) {
@@ -763,18 +820,37 @@ export class HUDManager {
       card.addEventListener('click', () => this.cb.onSelectSkin?.(skin.id));
       this.el.skinGrid.appendChild(card);
     }
+    if (this._armoryPreview && activeSkinId) {
+      this._armoryPreview.setSkin(activeSkinId);
+    }
   }
 
   switchMenuTab(tabName) {
     if (!tabName) {
       return;
     }
+    this._activeMenuTab = tabName;
     document.querySelectorAll('.tab-btn[data-tab]').forEach((b) => {
       b.classList.toggle('active', b.dataset.tab === tabName);
     });
     document.querySelectorAll('.menu-tab-pane').forEach((pane) => {
       pane.classList.toggle('hidden', pane.id !== `tab-${tabName}`);
     });
+    if (tabName === 'armory') {
+      const preview = this._ensureArmoryPreview();
+      if (preview) {
+        const activeCard = this.el.skinGrid?.querySelector?.('.skin-card.active');
+        if (activeCard?.dataset?.skinId) {
+          preview.setSkin(activeCard.dataset.skinId);
+        }
+        preview.start();
+      }
+    } else {
+      this._armoryPreview?.stop?.();
+    }
+    if (tabName === 'settings') {
+      this.renderCrosshairPreview();
+    }
   }
 
   _sanitizeCallsign(rawName, fallback = 'Player') {
@@ -2001,10 +2077,69 @@ export class HUDManager {
       this.setRadioMenuOpen(false);
       this.setScoreboardOpen(false);
       this.closeGameChat();
+      this.hideDamageSummary();
       document.body.classList.remove('game-playing');
     } else {
+      this._armoryPreview?.stop?.();
       document.body.classList.add('game-playing');
     }
+    if (screen === 'menu' && this._activeMenuTab === 'armory') {
+      this._ensureArmoryPreview()?.start?.();
+    } else if (screen !== 'menu') {
+      this._armoryPreview?.stop?.();
+    }
+  }
+
+  showDamageSummary(breakdown) {
+    const el = this.el.damageSummaryCard;
+    if (!el) {
+      return;
+    }
+    if (!breakdown || !Array.isArray(breakdown.entries) || breakdown.entries.length === 0) {
+      el.classList.add('hidden');
+      return;
+    }
+    el.textContent = '';
+    const title = document.createElement('div');
+    title.className = 'damage-summary-title';
+    title.textContent = breakdown.killer
+      ? `ELIMINATED BY ${breakdown.killer.name.toUpperCase()}${breakdown.killer.weaponName ? ` • ${breakdown.killer.weaponName}` : ''}`
+      : 'ROUND DAMAGE SUMMARY';
+    el.appendChild(title);
+
+    for (const entry of breakdown.entries) {
+      const row = document.createElement('div');
+      row.className = 'damage-summary-row';
+      const nameEl = document.createElement('span');
+      nameEl.textContent = entry.name;
+      const statsEl = document.createElement('span');
+      const parts = [];
+      if (entry.dealtDamage > 0) {
+        const s = document.createElement('span');
+        s.className = 'damage-dealt';
+        s.textContent = `-${entry.dealtDamage} (${entry.dealtHits})`;
+        parts.push(s);
+      }
+      if (entry.takenDamage > 0) {
+        const s = document.createElement('span');
+        s.className = 'damage-taken';
+        s.textContent = `taken ${entry.takenDamage} (${entry.takenHits})${entry.isHeadshot ? ' HS' : ''}`;
+        parts.push(s);
+      }
+      parts.forEach((p, idx) => {
+        if (idx > 0) {
+          statsEl.appendChild(document.createTextNode('  •  '));
+        }
+        statsEl.appendChild(p);
+      });
+      row.append(nameEl, statsEl);
+      el.appendChild(row);
+    }
+    el.classList.remove('hidden');
+  }
+
+  hideDamageSummary() {
+    this.el.damageSummaryCard?.classList.add('hidden');
   }
 
   setBuyMenuOpen(open, resumePointerLock = false) {
@@ -2134,6 +2269,9 @@ export class HUDManager {
     isHeadshot,
     isWallbang,
     isNoScope,
+    isThroughSmoke,
+    isFlashed,
+    isBackstab,
     involvesPlayer,
   }) {
     const entry = {
@@ -2146,6 +2284,9 @@ export class HUDManager {
       isHeadshot,
       isWallbang,
       isNoScope,
+      isThroughSmoke: Boolean(isThroughSmoke),
+      isFlashed: Boolean(isFlashed),
+      isBackstab: Boolean(isBackstab),
       involvesPlayer,
       ttl: 5.5,
     };
@@ -2177,10 +2318,31 @@ export class HUDManager {
 
       if (item.isWallbang) {
         const wb = document.createElement('span');
-        wb.className = 'kf-badge';
+        wb.className = 'kf-badge wb';
         wb.title = 'Wallbang';
         wb.innerHTML = BADGE_SVGS.wallbang;
         row.appendChild(wb);
+      }
+      if (item.isThroughSmoke) {
+        const sm = document.createElement('span');
+        sm.className = 'kf-badge smoke';
+        sm.title = 'Through Smoke';
+        sm.textContent = 'SMK';
+        row.appendChild(sm);
+      }
+      if (item.isFlashed) {
+        const fl = document.createElement('span');
+        fl.className = 'kf-badge flash';
+        fl.title = 'Blind Kill';
+        fl.textContent = 'FLSH';
+        row.appendChild(fl);
+      }
+      if (item.isBackstab) {
+        const bs = document.createElement('span');
+        bs.className = 'kf-badge knife';
+        bs.title = 'Backstab';
+        bs.textContent = 'BACK';
+        row.appendChild(bs);
       }
       if (item.isNoScope) {
         const ns = document.createElement('span');
@@ -2567,8 +2729,18 @@ export class HUDManager {
       }
     }
 
-    // Draw Live Rotating Tactical Radar & Dynamic Crosshair
-    this._drawRadar(playerCtrl, player, bots, peers, bomb, mapBuilder, effects, state.remoteBots);
+    // Draw Live Rotating Circular Tactical Radar & Dynamic Crosshair
+    this._drawRadar(
+      playerCtrl,
+      player,
+      bots,
+      peers,
+      bomb,
+      mapBuilder,
+      effects,
+      state.remoteBots,
+      state.radarContacts
+    );
     this._drawCrosshair(weapons, playerCtrl, settings, state.moveSpeedRatio);
   }
 
@@ -2644,148 +2816,28 @@ export class HUDManager {
     }
   }
 
-  _drawRadar(playerCtrl, player, bots, peers, bomb, mapBuilder, effects, remoteBots = null) {
-    const ctx = this.radarCtx;
-    const mapData = mapBuilder.currentMap;
-    if (!ctx || !mapData) {
-      return;
-    }
-
-    const w = this.el.radarCanvas.width;
-    const h = this.el.radarCanvas.height;
-    const cx = w / 2;
-    const cy = h / 2;
-    const scale = 2.65;
-
-    ctx.clearRect(0, 0, w, h);
-    ctx.fillStyle = '#0d131c';
-    ctx.fillRect(0, 0, w, h);
-
-    ctx.save();
-    ctx.translate(cx, cy);
-    // Rotate radar so player's facing direction is ALWAYS UP!
-    ctx.rotate(playerCtrl.yaw);
-
-    const toRadar = (wx, wz) => [
-      (wx - playerCtrl.position.x) * scale,
-      (wz - playerCtrl.position.z) * scale,
-    ];
-
-    // Draw map geometry footprint
-    ctx.fillStyle = '#313d4f';
-    ctx.strokeStyle = '#52627a';
-    ctx.lineWidth = 1;
-    for (const b of mapData.boxes) {
-      if (b.h < 1.2) {
-        continue;
-      }
-      const [rx, rz] = toRadar(b.x, b.z);
-      const rw = b.w * scale;
-      const rd = b.d * scale;
-      ctx.fillRect(rx - rw / 2, rz - rd / 2, rw, rd);
-    }
-
-    // Bombsites A & B
-    ctx.font = 'bold 12px monospace';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    for (const site of Object.values(mapData.bombsites)) {
-      const [sx, sz] = toRadar(site.x, site.z);
-      ctx.fillStyle = 'rgba(231, 76, 60, 0.25)';
-      ctx.beginPath();
-      ctx.arc(sx, sz, site.radius * scale, 0, Math.PI * 2);
-      ctx.fill();
-      ctx.fillStyle = '#ff6b6b';
-      ctx.fillText(site.id, sx, sz);
-    }
-
-    // Active smokes
-    for (const sm of effects.smokes) {
-      const [sx, sz] = toRadar(sm.pos.x, sm.pos.z);
-      ctx.fillStyle = 'rgba(210, 220, 232, 0.65)';
-      ctx.beginPath();
-      ctx.arc(sx, sz, sm.radius * scale, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Dropped or Planted C4 pulse
-    if (
-      bomb.state === BOMB_STATE.PLANTED ||
-      (bomb.state === BOMB_STATE.DROPPED && player.team === TEAM.T)
-    ) {
-      const [bx, bz] = toRadar(bomb.position.x, bomb.position.z);
-      const pulse = 4 + Math.sin(performance.now() * 0.015) * 2.5;
-      ctx.fillStyle = bomb.state === BOMB_STATE.PLANTED ? '#ff2222' : '#ffd32a';
-      ctx.beginPath();
-      ctx.arc(bx, bz, pulse, 0, Math.PI * 2);
-      ctx.fill();
-    }
-
-    // Draw bots & remote peers (allies always visible; enemies visible when nearby or firing!)
-    const drawDot = (wx, wz, color) => {
-      const [dx, dz] = toRadar(wx, wz);
-      const d = Math.hypot(dx, dz);
-      const maxR = cx - 8;
-      const fx = d > maxR ? (dx / d) * maxR : dx;
-      const fz = d > maxR ? (dz / d) * maxR : dz;
-      ctx.fillStyle = color;
-      ctx.beginPath();
-      ctx.arc(fx, fz, 4, 0, Math.PI * 2);
-      ctx.fill();
-    };
-
-    for (const bot of bots) {
-      if (!bot.alive) {
-        continue;
-      }
-      if (bot.team === player.team) {
-        drawDot(bot.position.x, bot.position.z, bot.team === TEAM.CT ? '#5cb3ff' : '#f0b23a');
-      } else if (bot.spottedEnemyId || bot.position.distanceTo(playerCtrl.position) < 22) {
-        drawDot(bot.position.x, bot.position.z, '#ff4757');
-      }
-    }
-    for (const p of peers.values()) {
-      if (!p.alive) {
-        continue;
-      }
-      drawDot(p.pos.x, p.pos.z, p.team === player.team ? '#5cb3ff' : '#ff4757');
-    }
-    if (remoteBots && typeof remoteBots.values === 'function') {
-      for (const rb of remoteBots.values()) {
-        if (!rb.alive || !rb.pos) {
-          continue;
-        }
-        if (rb.team === player.team) {
-          drawDot(rb.pos.x, rb.pos.z, rb.team === TEAM.CT ? '#5cb3ff' : '#f0b23a');
-        } else if (
-          Math.hypot(rb.pos.x - playerCtrl.position.x, rb.pos.z - playerCtrl.position.z) < 22
-        ) {
-          drawDot(rb.pos.x, rb.pos.z, '#ff4757');
-        }
-      }
-    }
-
-    ctx.restore();
-
-    // Player center arrow + FOV cone
-    ctx.save();
-    ctx.translate(cx, cy);
-    ctx.fillStyle = 'rgba(255, 255, 255, 0.12)';
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.arc(0, 0, 38, -Math.PI * 0.72, -Math.PI * 0.28);
-    ctx.closePath();
-    ctx.fill();
-
-    ctx.fillStyle = '#ffffff';
-    ctx.beginPath();
-    ctx.moveTo(0, -6);
-    ctx.lineTo(5, 5);
-    ctx.lineTo(0, 2);
-    ctx.lineTo(-5, 5);
-    ctx.closePath();
-    ctx.fill();
-    ctx.restore();
+  _drawRadar(
+    playerCtrl,
+    player,
+    bots,
+    peers,
+    bomb,
+    mapBuilder,
+    effects,
+    remoteBots = null,
+    radarContacts = null
+  ) {
+    renderTacticalRadar(this.radarCtx, this.el.radarCanvas, {
+      playerCtrl,
+      player,
+      bots,
+      peers,
+      remoteBots,
+      bomb,
+      mapBuilder,
+      effects,
+      radarContacts,
+    });
   }
 
   _drawCrosshair(weapons, playerCtrl, settings, moveSpeedRatio) {
@@ -2795,82 +2847,36 @@ export class HUDManager {
     }
     const w = this.el.crosshairCanvas.width;
     const h = this.el.crosshairCanvas.height;
-    ctx.clearRect(0, 0, w, h);
 
     // Hide standard crosshair while zoomed in sniper scope
     if (weapons.zoomLevel > 0) {
+      ctx.clearRect(0, 0, w, h);
       return;
     }
-
-    const cx = w / 2;
-    const cy = h / 2;
 
     const spread = weapons.getCurrentSpread(
       moveSpeedRatio,
       playerCtrl.isCrouching,
       !playerCtrl.isGrounded
     );
-    const dynamicBloom =
+    const dynamicBloomPx =
       settings.crosshairStyle === 'classic_dynamic' ? Math.min(34, spread * 340) : 0;
 
-    const size = settings.crosshairSize || 8;
-    const gap = (settings.crosshairGap || 4) + dynamicBloom;
-    const thick = settings.crosshairThickness || 2;
+    renderCrosshair(ctx, w, h, settings, {
+      dynamicBloomPx,
+      hitMarkerTimer: this.hitMarkerTimer,
+      hitMarkerHeadshot: this.hitMarkerIsHead,
+      hitMarkerKill: this.hitMarkerIsKill,
+    });
 
-    ctx.save();
-    ctx.fillStyle = settings.crosshairColor || '#00ff66';
-    ctx.strokeStyle = 'rgba(0,0,0,0.75)';
-    ctx.lineWidth = 1;
-
-    const drawBar = (x, y, bw, bh) => {
-      ctx.fillRect(x, y, bw, bh);
-      ctx.strokeRect(x, y, bw, bh);
-    };
-
-    if (settings.crosshairStyle === 'dot') {
-      drawBar(cx - 2, cy - 2, 4, 4);
-    } else {
-      // Left & Right
-      drawBar(cx - gap - size, cy - thick / 2, size, thick);
-      drawBar(cx + gap, cy - thick / 2, size, thick);
-      // Bottom
-      drawBar(cx - thick / 2, cy + gap, thick, size);
-      // Top (omitted for T-shape style!)
-      if (settings.crosshairStyle !== 't_shape') {
-        drawBar(cx - thick / 2, cy - gap - size, thick, size);
-      }
-      if (settings.crosshairDot) {
-        drawBar(cx - 1.5, cy - 1.5, 3, 3);
-      }
-    }
-
-    // Hitmarker X / Headshot Ring!
-    if (this.hitMarkerTimer > 0) {
-      ctx.strokeStyle = this.hitMarkerIsHead
-        ? '#ffd700'
-        : this.hitMarkerIsKill
-          ? '#ff4757'
-          : '#ffffff';
-      ctx.lineWidth = this.hitMarkerIsHead ? 2.8 : 2;
-      const inner = 5;
-      const outer = this.hitMarkerIsKill ? 15 : 11;
+    if (this.hitMarkerTimer > 0 && this.hitMarkerIsHead) {
+      ctx.save();
+      ctx.strokeStyle = '#ffd700';
+      ctx.lineWidth = 2.4;
       ctx.beginPath();
-      ctx.moveTo(cx - outer, cy - outer);
-      ctx.lineTo(cx - inner, cy - inner);
-      ctx.moveTo(cx + outer, cy - outer);
-      ctx.lineTo(cx + inner, cy - inner);
-      ctx.moveTo(cx - outer, cy + outer);
-      ctx.lineTo(cx - inner, cy + inner);
-      ctx.moveTo(cx + outer, cy + outer);
-      ctx.lineTo(cx + inner, cy + inner);
+      ctx.arc(w / 2, h / 2, 18, 0, Math.PI * 2);
       ctx.stroke();
-
-      if (this.hitMarkerIsHead) {
-        ctx.beginPath();
-        ctx.arc(cx, cy, 18, 0, Math.PI * 2);
-        ctx.stroke();
-      }
+      ctx.restore();
     }
-    ctx.restore();
   }
 }

@@ -56,6 +56,7 @@
         <div id="progressTrack"><div id="progressFill"></div></div>
       </div>
       <div id="actionPrompt" class="hidden"></div>
+      <div id="damageSummaryCard" class="damage-summary-card hidden"></div>
 
       <!-- Radio Command Overlay & Feed -->
       <div id="radioMenu" class="hidden">
@@ -307,9 +308,33 @@
 
         <!-- TAB 2: ARMORY & SKINS -->
         <div id="tab-armory" class="menu-tab-pane hidden">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:14px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:12px;">
             <p class="section-label" style="margin:0;">Weapon Finishes — All Unlocked</p>
             <span id="careerXpBadge" style="font-family:monospace; font-size:13px; color:#ffd166;"></span>
+          </div>
+          <div class="armory-stage">
+            <canvas id="armoryPreviewCanvas" width="480" height="210"></canvas>
+            <div class="armory-stage-bar">
+              <span class="armory-stage-hint">Drag to rotate 3D weapon</span>
+              <select id="armoryWeaponSelect" class="lan-ip-select" aria-label="Preview Weapon">
+                <option value="ak47">Korsak-47</option>
+                <option value="m4a4">Sentinel-4</option>
+                <option value="m4a1s">Phantom-4S</option>
+                <option value="awp">Apex .338</option>
+                <option value="ssg08">Ranger .308</option>
+                <option value="deagle">Monarch .50</option>
+                <option value="usps">Spectre-9S</option>
+                <option value="glock">Viper-18</option>
+                <option value="p250">Kestrel .40</option>
+                <option value="mp9">Wasp-9</option>
+                <option value="mac10">Rattler-10</option>
+                <option value="p90">PDW-50</option>
+                <option value="nova">Breacher 12G</option>
+                <option value="famas">Valkyrie-B</option>
+                <option value="galil">Nomad-556</option>
+                <option value="knife">Talon Blade</option>
+              </select>
+            </div>
           </div>
           <div id="skinGrid" class="skin-grid"></div>
         </div>
@@ -839,8 +864,45 @@
             </select>
           </div>
           <div class="setting-row">
-            <label for="setCrosshairSize">Crosshair Size</label>
-            <input id="setCrosshairSize" type="range" min="4" max="18" value="8" />
+            <label for="setCrosshairSize">Crosshair Length</label>
+            <input id="setCrosshairSize" type="range" min="3" max="18" value="8" />
+          </div>
+          <div class="setting-row">
+            <label for="setCrosshairGap">Crosshair Gap</label>
+            <input id="setCrosshairGap" type="range" min="0" max="16" value="4" />
+          </div>
+          <div class="setting-row">
+            <label for="setCrosshairThickness">Crosshair Thickness</label>
+            <input id="setCrosshairThickness" type="range" min="1" max="5" value="2" />
+          </div>
+          <div class="setting-row">
+            <label for="setCrosshairOpacity">Crosshair Opacity</label>
+            <input id="setCrosshairOpacity" type="range" min="30" max="100" value="100" />
+          </div>
+          <div class="setting-row">
+            <label for="setCrosshairDot">Crosshair Center Dot</label>
+            <select id="setCrosshairDot">
+              <option value="off">Off</option>
+              <option value="on">On</option>
+            </select>
+          </div>
+          <div class="setting-row">
+            <label for="setCrosshairOutline">Crosshair Outline</label>
+            <select id="setCrosshairOutline">
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <div class="setting-row crosshair-preview-row">
+            <span>Live Crosshair Preview</span>
+            <canvas id="crosshairPreviewCanvas" width="132" height="78"></canvas>
+          </div>
+          <div class="setting-row">
+            <label for="setLeftHanded">Viewmodel Handedness</label>
+            <select id="setLeftHanded">
+              <option value="right">Right Hand</option>
+              <option value="left">Left Hand</option>
+            </select>
           </div>
           <div class="setting-row">
             <label for="setVoiceAnnouncer">Voice Announcer Callouts</label>

@@ -13,6 +13,16 @@ export class CSAudioEngine {
     this.voiceEnabled = true;
     this.listenerPos = { x: 0, y: 1.7, z: 0 };
     this.listenerYaw = 0;
+    this.occlusionProvider = null;
+  }
+
+  /**
+   * Optional callback `(listenerPos, worldPos) => number` returning how many solid map walls
+   * occlude the sound path so 3D gunshots & footsteps muffle cleanly behind masonry.
+   * @param {((listenerPos: { x: number, y: number, z: number }, worldPos: { x: number, y: number, z: number }) => number) | null} fn
+   */
+  setOcclusionProvider(fn) {
+    this.occlusionProvider = typeof fn === 'function' ? fn : null;
   }
 
   init() {
@@ -98,8 +108,34 @@ export class CSAudioEngine {
       return null;
     }
 
-    const atten = Math.max(0.04, Math.pow(1 - dist / maxDist, 1.5));
+    let atten = Math.max(0.04, Math.pow(1 - dist / maxDist, 1.5));
+
+    // Tactical acoustic wall occlusion: apply low-pass muffling when masonry blocks direct line of sight
+    let occludingWalls = 0;
+    if (this.occlusionProvider && dist > 1.2) {
+      try {
+        occludingWalls = Math.max(
+          0,
+          Number(this.occlusionProvider(this.listenerPos, worldPos)) || 0
+        );
+      } catch {
+        occludingWalls = 0;
+      }
+    }
+    if (occludingWalls > 0) {
+      atten *= occludingWalls >= 2 ? 0.56 : 0.74;
+    }
     gain.gain.value = atten;
+
+    let tailNode = gain;
+    if (occludingWalls > 0 && typeof this.ctx.createBiquadFilter === 'function') {
+      const muffle = this.ctx.createBiquadFilter();
+      muffle.type = 'lowpass';
+      muffle.frequency.value = occludingWalls >= 2 ? 520 : 980;
+      muffle.Q.value = 0.7;
+      tailNode.connect(muffle);
+      tailNode = muffle;
+    }
 
     if (typeof this.ctx.createStereoPanner === 'function' && dist > 0.3) {
       // Right vector for Three.js YXZ camera with yaw around Y (forward = -sin(yaw), 0, -cos(yaw))
@@ -108,10 +144,10 @@ export class CSAudioEngine {
       const pan = Math.max(-0.95, Math.min(0.95, (dx * rightX + dz * rightZ) / dist));
       const panner = this.ctx.createStereoPanner();
       panner.pan.value = pan;
-      gain.connect(panner);
+      tailNode.connect(panner);
       panner.connect(this.masterGain);
     } else {
-      gain.connect(this.masterGain);
+      tailNode.connect(this.masterGain);
     }
     return gain;
   }
@@ -442,6 +478,78 @@ export class CSAudioEngine {
       freq: 900,
       duration: 0.04,
       gainPeak: 0.24,
+    });
+  }
+
+  /**
+   * Visceral melee impact audio: metallic wall spark, crisp flesh slash, or lethal backstab crunch.
+   */
+  playKnifeHit({ isBackstab = false, isHeavy = false, isWorld = false, worldPos = null } = {}) {
+    if (!this.init()) {
+      return;
+    }
+    const dest = this._createSpatialNode(worldPos, 32);
+    if (!dest) {
+      return;
+    }
+    if (isWorld) {
+      // Crisp metallic wall scrape / spark
+      this._playTone(dest, {
+        type: 'triangle',
+        freq: 2950,
+        freqEnd: 1700,
+        duration: 0.095,
+        gainPeak: 0.3,
+      });
+      this._playNoiseBurst(dest, {
+        filterType: 'highpass',
+        freq: 2800,
+        duration: 0.055,
+        gainPeak: 0.28,
+      });
+      return;
+    }
+    if (isBackstab) {
+      // Visceral heavy backstab crunch + steel ring
+      this._playTone(dest, {
+        type: 'sawtooth',
+        freq: 240,
+        freqEnd: 52,
+        duration: 0.16,
+        gainPeak: 0.58,
+      });
+      this._playTone(dest, {
+        type: 'triangle',
+        freq: 1950,
+        freqEnd: 920,
+        duration: 0.11,
+        gainPeak: 0.36,
+      });
+      this._playNoiseBurst(dest, {
+        filterType: 'bandpass',
+        freq: 1350,
+        freqEnd: 420,
+        q: 1.2,
+        duration: 0.12,
+        gainPeak: 0.52,
+      });
+      return;
+    }
+    // Crisp flesh slash / heavy stab thud
+    this._playTone(dest, {
+      type: 'triangle',
+      freq: isHeavy ? 210 : 280,
+      freqEnd: isHeavy ? 62 : 95,
+      duration: isHeavy ? 0.12 : 0.085,
+      gainPeak: isHeavy ? 0.48 : 0.36,
+    });
+    this._playNoiseBurst(dest, {
+      filterType: 'bandpass',
+      freq: isHeavy ? 1500 : 2100,
+      freqEnd: 600,
+      q: 1.5,
+      duration: isHeavy ? 0.085 : 0.06,
+      gainPeak: isHeavy ? 0.42 : 0.32,
     });
   }
 

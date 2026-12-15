@@ -20,11 +20,20 @@ import { MAPS } from '../src/cs/maps/mapsData.js';
 import { EconomySystem } from '../src/cs/modes/EconomySystem.js';
 import { MatchManager } from '../src/cs/modes/MatchManager.js';
 import {
+  computeBackstabCheck,
+  hasLineOfSight,
+  normalizeBoxToAabb,
+  recordHitboxHistory,
+  sampleHitboxHistory,
+} from '../src/cs/sim/SharedSim.js';
+import {
   ARMS_RACE_LADDER,
   calculateShotDamage,
   WEAPON_SLOT,
   WEAPONS,
 } from '../src/cs/weapons/WeaponCatalog.js';
+
+export { hasLineOfSight };
 
 import { sanitizeCallsign } from './vote-manager.js';
 
@@ -79,147 +88,6 @@ function round3(val) {
     return 0;
   }
   return Math.round(n * 1000) / 1000;
-}
-
-function normalizeBoxToAabb(box) {
-  if (
-    box.minX !== undefined &&
-    box.maxX !== undefined &&
-    box.minY !== undefined &&
-    box.maxY !== undefined &&
-    box.minZ !== undefined &&
-    box.maxZ !== undefined
-  ) {
-    return box;
-  }
-  const halfW = (box.w || 0) * 0.5;
-  const halfD = (box.d || 0) * 0.5;
-  const minY = box.y || 0;
-  return {
-    minX: (box.x || 0) - halfW,
-    maxX: (box.x || 0) + halfW,
-    minY,
-    maxY: minY + (box.h || 0),
-    minZ: (box.z || 0) - halfD,
-    maxZ: (box.z || 0) + halfD,
-    wallbangable: Boolean(box.wallbangable),
-  };
-}
-
-/**
- * 3D slab-raycast Line-of-Sight check between points `a` and `b` against map boxes.
- * Accepts either raw `MAPS[id].boxes` (`{ x, y, z, w, h, d }`) or precomputed AABBs.
- * @param {{ x: number, y: number, z: number }} a
- * @param {{ x: number, y: number, z: number }} b
- * @param {Array<Object>} boxes
- * @returns {boolean} true if unobstructed line-of-sight exists
- */
-export function hasLineOfSight(a, b, boxes = []) {
-  if (!a || !b || !Array.isArray(boxes) || boxes.length === 0) {
-    return true;
-  }
-  const ax = a.x || 0;
-  const ay = a.y || 0;
-  const az = a.z || 0;
-  const dx = (b.x || 0) - ax;
-  const dy = (b.y || 0) - ay;
-  const dz = (b.z || 0) - az;
-
-  if (dx * dx + dy * dy + dz * dz < 1e-8) {
-    return true;
-  }
-
-  for (let i = 0; i < boxes.length; i++) {
-    const box = boxes[i];
-    const minX = box.minX !== undefined ? box.minX : (box.x || 0) - (box.w || 0) * 0.5;
-    const maxX = box.maxX !== undefined ? box.maxX : (box.x || 0) + (box.w || 0) * 0.5;
-    const minY = box.minY !== undefined ? box.minY : box.y || 0;
-    const maxY = box.maxY !== undefined ? box.maxY : (box.y || 0) + (box.h || 0);
-    const minZ = box.minZ !== undefined ? box.minZ : (box.z || 0) - (box.d || 0) * 0.5;
-    const maxZ = box.maxZ !== undefined ? box.maxZ : (box.z || 0) + (box.d || 0) * 0.5;
-
-    let tmin = 0.001;
-    let tmax = 0.999;
-
-    // X slab
-    if (Math.abs(dx) < 1e-8) {
-      if (ax < minX || ax > maxX) {
-        continue;
-      }
-    } else {
-      const invX = 1 / dx;
-      let t1 = (minX - ax) * invX;
-      let t2 = (maxX - ax) * invX;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
-      if (t1 > tmin) {
-        tmin = t1;
-      }
-      if (t2 < tmax) {
-        tmax = t2;
-      }
-      if (tmin > tmax) {
-        continue;
-      }
-    }
-
-    // Y slab
-    if (Math.abs(dy) < 1e-8) {
-      if (ay < minY || ay > maxY) {
-        continue;
-      }
-    } else {
-      const invY = 1 / dy;
-      let t1 = (minY - ay) * invY;
-      let t2 = (maxY - ay) * invY;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
-      if (t1 > tmin) {
-        tmin = t1;
-      }
-      if (t2 < tmax) {
-        tmax = t2;
-      }
-      if (tmin > tmax) {
-        continue;
-      }
-    }
-
-    // Z slab
-    if (Math.abs(dz) < 1e-8) {
-      if (az < minZ || az > maxZ) {
-        continue;
-      }
-    } else {
-      const invZ = 1 / dz;
-      let t1 = (minZ - az) * invZ;
-      let t2 = (maxZ - az) * invZ;
-      if (t1 > t2) {
-        const tmp = t1;
-        t1 = t2;
-        t2 = tmp;
-      }
-      if (t1 > tmin) {
-        tmin = t1;
-      }
-      if (t2 < tmax) {
-        tmax = t2;
-      }
-      if (tmin > tmax) {
-        continue;
-      }
-    }
-
-    return false;
-  }
-
-  return true;
 }
 
 function distSq3(a, b) {
@@ -448,6 +316,9 @@ export class DedicatedMatchEngine {
     this._mapData = null;
     this._aabbs = [];
     this._ramps = [];
+    // Active world tactical utility effects synced to join-in-progress players
+    this.activeSmokes = [];
+    this.activeFires = [];
     this._waypoints = [];
     this._waypointMap = new Map();
 
@@ -1603,6 +1474,8 @@ export class DedicatedMatchEngine {
     }
 
     // Rebuild bots cleanly to maintain exact teamSize per side
+    this.activeSmokes = [];
+    this.activeFires = [];
     this.bots.clear();
     this._ensureTeamRoster(TEAM.CT);
     this._ensureTeamRoster(TEAM.T);
@@ -2344,7 +2217,58 @@ export class DedicatedMatchEngine {
   }
 
   /**
-   * Apply authoritative damage from a human player onto an NPC bot.
+   * Track active smokes & fire patches for Join-in-Progress clients.
+   */
+  recordGrenadeThrow(msg = {}) {
+    const gType = String(msg.grenadeType || '').toLowerCase();
+    if (gType !== 'smoke' && gType !== 'molotov' && gType !== 'incendiary') {
+      return;
+    }
+    const origin = msg.origin;
+    const dir = msg.dir;
+    if (!origin) {
+      return;
+    }
+    const estDist = gType === 'smoke' ? 11 : 10;
+    const dx = Number(dir?.x) || 0;
+    const dz = Number(dir?.z) || 0;
+    const hLen = Math.hypot(dx, dz) || 1;
+    const pos = {
+      x: round3((Number(origin.x) || 0) + (dx / hLen) * estDist),
+      y: round3(Math.max(0, (Number(origin.y) || 1.4) - 1.4)),
+      z: round3((Number(origin.z) || 0) + (dz / hLen) * estDist),
+    };
+    if (gType === 'smoke') {
+      this.activeSmokes.push({ pos, radius: 4.5, ttl: 18.0 });
+      if (this.activeSmokes.length > 8) {
+        this.activeSmokes.shift();
+      }
+    } else {
+      this.activeFires.push({ pos, radius: 3.4, ttl: 7.0 });
+      if (this.activeFires.length > 8) {
+        this.activeFires.shift();
+      }
+    }
+  }
+
+  getActiveWorldEffects() {
+    return {
+      smokes: this.activeSmokes.map((s) => ({
+        pos: { x: round3(s.pos.x), y: round3(s.pos.y), z: round3(s.pos.z) },
+        radius: s.radius,
+        ttl: round3(s.ttl),
+      })),
+      fires: this.activeFires.map((f) => ({
+        pos: { x: round3(f.pos.x), y: round3(f.pos.y), z: round3(f.pos.z) },
+        radius: f.radius,
+        ttl: round3(f.ttl),
+      })),
+    };
+  }
+
+  /**
+   * Apply authoritative damage from a human player onto an NPC bot, with bounded
+   * WAN lag-compensation hitbox rewind (<= 250ms) and shared horizontal backstab validation.
    */
   applyHumanHitOnBot({
     fromId,
@@ -2357,6 +2281,8 @@ export class DedicatedMatchEngine {
     isHeadshot = false,
     isWallbang = false,
     isNoScope = false,
+    clientTimeMs = null,
+    hitPoint = null,
   } = {}) {
     const bot = this.bots.get(botId);
     if (!bot || !bot.alive) {
@@ -2373,7 +2299,37 @@ export class DedicatedMatchEngine {
       };
     }
 
-    const clampedDmg = Math.max(1, Math.min(500, Math.round(Number(damage) || 0)));
+    // Bounded WAN lag-compensation rewind check (up to 250ms historical hitbox window)
+    if (hitPoint && Array.isArray(bot.posHistory) && bot.posHistory.length > 0) {
+      const nowMs = Date.now();
+      const rewindMs = Number.isFinite(Number(clientTimeMs))
+        ? Math.max(0, Math.min(250, nowMs - Number(clientTimeMs)))
+        : 0;
+      const rewound = sampleHitboxHistory(bot.posHistory, nowMs - rewindMs) || bot.pos;
+      const dxCur = (Number(hitPoint.x) || 0) - bot.pos.x;
+      const dzCur = (Number(hitPoint.z) || 0) - bot.pos.z;
+      const dxRew = (Number(hitPoint.x) || 0) - rewound.x;
+      const dzRew = (Number(hitPoint.z) || 0) - rewound.z;
+      const minDist = Math.min(Math.hypot(dxCur, dzCur), Math.hypot(dxRew, dzRew));
+      // Generous 3.5m sanity cap prevents spoofed hits while forgiving WAN movement jitter
+      if (minDist > 3.5) {
+        return {
+          ok: false,
+          killed: false,
+          hpRemaining: bot.hp,
+          bot: this._serializeBot(bot),
+        };
+      }
+    }
+
+    let resolvedDmg = Number(damage) || 0;
+    if (weaponId === 'knife' && attacker?.pos) {
+      const isBackstab = computeBackstabCheck(attacker.pos, bot.pos, bot.yaw, null, 0.25);
+      if (isBackstab && resolvedDmg >= 65) {
+        resolvedDmg = Math.max(resolvedDmg, WEAPONS.knife?.backstabDamage || 185);
+      }
+    }
+    const clampedDmg = Math.max(1, Math.min(500, Math.round(resolvedDmg)));
     const clampedArmorDmg = Math.max(0, Math.min(100, Math.round(Number(armorDamage) || 0)));
 
     bot.hp = Math.max(0, bot.hp - clampedDmg);
@@ -3852,6 +3808,7 @@ export class DedicatedMatchEngine {
 
     const roles = { designatedDefuserId, designatedRetrieverId };
 
+    const nowWallMs = Date.now();
     for (const bot of this.bots.values()) {
       if (!bot.alive) {
         bot.planting = false;
@@ -3860,6 +3817,15 @@ export class DedicatedMatchEngine {
         bot.isMoving = false;
         continue;
       }
+      if (!Array.isArray(bot.posHistory)) {
+        bot.posHistory = [];
+      }
+      recordHitboxHistory(
+        bot.posHistory,
+        nowWallMs,
+        { x: bot.pos.x, y: bot.pos.y, z: bot.pos.z, isCrouching: Boolean(bot.isCrouching) },
+        350
+      );
 
       if (bot.fireCooldown > 0) {
         bot.fireCooldown = Math.max(0, bot.fireCooldown - dt);
@@ -4049,6 +4015,20 @@ export class DedicatedMatchEngine {
     }
     this._simTime += stepDt;
 
+    // Decay active smoke & fire timers for Join-in-Progress clients
+    for (let i = this.activeSmokes.length - 1; i >= 0; i--) {
+      this.activeSmokes[i].ttl -= stepDt;
+      if (this.activeSmokes[i].ttl <= 0) {
+        this.activeSmokes.splice(i, 1);
+      }
+    }
+    for (let i = this.activeFires.length - 1; i >= 0; i--) {
+      this.activeFires[i].ttl -= stepDt;
+      if (this.activeFires[i].ttl <= 0) {
+        this.activeFires.splice(i, 1);
+      }
+    }
+
     // 1. Match-end intermission countdown -> rotate to next map in rotation!
     if (this.match.phase === ROUND_PHASE.MATCH_END) {
       this.intermissionTimer -= stepDt;
@@ -4072,6 +4052,8 @@ export class DedicatedMatchEngine {
     } else if (transition === 'halftime_swap') {
       this._performHalftimeSwap();
     } else if (transition === 'new_round' || transition === 'new_round_after_halftime') {
+      this.activeSmokes = [];
+      this.activeFires = [];
       this._resetEntitiesForNewRound({
         resetEconomy: transition === 'new_round_after_halftime',
       });
@@ -4279,6 +4261,7 @@ export class DedicatedMatchEngine {
           alive: this._getLivingCombatants(TEAM.T).length,
         },
       },
+      worldEffects: this.getActiveWorldEffects(),
     };
   }
 }
